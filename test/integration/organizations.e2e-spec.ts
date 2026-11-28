@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import request from 'supertest';
 import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/core/prisma/prisma.service';
+import { AuthService } from '../../src/modules/auth/auth.service';
 
 type Identity = { id: string; token: string };
 type Sharing = {
@@ -62,7 +63,7 @@ describe('isolated organization lifecycle and scoped authorization', () => {
   const adminOrg = (id: string) => `/admin/organizations/${id}`;
   const decision = { reason: 'Isolated lifecycle fixture' };
 
-  async function user(code: RoleCode): Promise<Identity> {
+  async function user(code: RoleCode, verified = true): Promise<Identity> {
     const roleId = roles.get(code)!;
     const { id } = await db.user.create({
       data: {
@@ -70,6 +71,7 @@ describe('isolated organization lifecycle and scoped authorization', () => {
         firstName: 'Synthetic',
         lastName: 'Fixture',
         passwordHash: 'fixture',
+        emailVerifiedAt: verified ? new Date() : null,
         roleId,
         roleAssignments: { create: { roleId } },
       },
@@ -92,11 +94,15 @@ describe('isolated organization lifecycle and scoped authorization', () => {
     return (response.body as { id: string }).id;
   }
 
-  function admit(organizationId: string, member: Identity) {
+  function admit(
+    organizationId: string,
+    member: Identity,
+    body: Record<string, unknown> = { userId: member.id, ...decision },
+  ) {
     return http()
       .post(`${adminOrg(organizationId)}/memberships`)
       .set(...auth(admin))
-      .send({ userId: member.id });
+      .send(body);
   }
 
   async function membership(organizationId: string, member: Identity) {
@@ -109,13 +115,14 @@ describe('isolated organization lifecycle and scoped authorization', () => {
     membershipId: string,
     actor: Identity,
     value: 'ORG_ADMIN' | 'MEMBER',
+    expectedRevision = 1,
   ) {
     return http()
       .patch(
         `${adminOrg(organizationId)}/memberships/${membershipId}/permission`,
       )
       .set(...auth(actor))
-      .send({ permission: value });
+      .send({ permission: value, expectedRevision, ...decision });
   }
 
   function lifecycle(
@@ -134,11 +141,30 @@ describe('isolated organization lifecycle and scoped authorization', () => {
     membershipId: string,
     action: 'suspend' | 'remove',
     actor = admin,
+    expectedRevision = 1,
   ) {
     return http()
       .post(`${org(organizationId)}/memberships/${membershipId}/${action}`)
       .set(...auth(actor))
-      .send(decision);
+      .send({ ...decision, expectedRevision });
+  }
+
+  function leave(
+    organizationId: string,
+    member: Identity,
+    membershipId: string,
+    expectedRevision = 1,
+  ) {
+    return http()
+      .post(`${org(organizationId)}/memberships/me/leave`)
+      .set(...auth(member))
+      .send({ membershipId, expectedRevision });
+  }
+
+  async function promote(organizationId: string, member: Identity) {
+    const id = await membership(organizationId, member);
+    await permission(organizationId, id, admin, 'ORG_ADMIN').expect(200);
+    return id;
   }
 
   async function fixture() {
@@ -216,6 +242,331 @@ describe('isolated organization lifecycle and scoped authorization', () => {
   const relationshipStatus = async (id: string) =>
     (await db.careRelationship.findUniqueOrThrow({ where: { id } })).status;
 
+  const episode = (id: string) =>
+    db.organizationMembership.findUniqueOrThrow({ where: { id } });
+  const history = (organizationId: string, id: string, actor = admin) =>
+    http()
+      .get(`${adminOrg(organizationId)}/memberships/${id}/history`)
+      .set(...auth(actor));
+  const audits = (id: string) =>
+    db.auditLog.count({
+      where: { targetType: 'ORGANIZATION_MEMBERSHIP', targetId: id },
+    });
+
+  it('admits verified accounts once without assigning roles, consuming invitations, or creating grants', async () => {
+    const organizationId = await organization();
+    const target = await user(RoleCode.CLIENT, false);
+    await admit(organizationId, target)
+      .expect(409)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({ code: 'MEMBERSHIP_EMAIL_UNVERIFIED' });
+      });
+    for (const data of [
+      { status: 'INACTIVE' },
+      { status: 'SUSPENDED' },
+      { status: 'ACTIVE', deletedAt: new Date() },
+    ] as const) {
+      await db.user.update({ where: { id: target.id }, data });
+      await admit(organizationId, target).expect(404);
+    }
+    const account = await db.user.update({
+      where: { id: target.id },
+      data: { status: 'ACTIVE', deletedAt: null, emailVerifiedAt: new Date() },
+    });
+    const invitation = await db.organizationInvitation.create({
+      data: {
+        organizationId,
+        email: account.email,
+        type: 'CLIENT',
+        tokenHash: randomUUID(),
+        invitedById: admin.id,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    for (const invalid of [
+      { userId: target.id },
+      { userId: target.id, ...decision, permission: 'ORG_ADMIN' },
+      { userId: target.id, ...decision, status: 'SUSPENDED' },
+      { userId: target.id, ...decision, acceptedAt: null },
+    ]) {
+      await admit(organizationId, target, invalid).expect(400);
+    }
+    const replies = await Promise.all([
+      admit(organizationId, target),
+      admit(organizationId, target),
+    ]);
+    expect(replies.map(({ status }) => status).sort()).toEqual([201, 409]);
+    expect(replies.find(({ status }) => status === 409)?.body).toMatchObject({
+      code: 'MEMBERSHIP_ALREADY_CURRENT',
+    });
+    const [{ id }] = await db.organizationMembership.findMany({
+      where: { organizationId, userId: target.id },
+    });
+    const admitted = await episode(id);
+    expect(admitted).toMatchObject({
+      permission: 'MEMBER',
+      status: 'ACTIVE',
+      revision: 1,
+    });
+    expect(admitted.acceptedAt).toEqual(admitted.joinedAt);
+    expect(
+      await db.auditLog.findFirstOrThrow({ where: { targetId: id } }),
+    ).toMatchObject({
+      actorUserId: admin.id,
+      metadata: {
+        reason: decision.reason,
+        revision: 1,
+        authority: 'PLATFORM_ADMIN',
+      },
+    });
+    expect(
+      await db.organizationInvitation.findUniqueOrThrow({
+        where: { id: invitation.id },
+      }),
+    ).toEqual(invitation);
+    expect(await db.userRole.count({ where: { userId: target.id } })).toBe(1);
+    expect(await db.careRelationship.count({ where: { organizationId } })).toBe(
+      0,
+    );
+    expect(
+      await db.journalShare.count({
+        where: { relationship: { organizationId } },
+      }),
+    ).toBe(0);
+  });
+
+  it.each(['leave', 'suspend', 'remove', 'demote'] as const)(
+    'protects the last effective Org Admin from %s',
+    async (action) => {
+      const organizationId = await organization();
+      const actor = await user(RoleCode.CLIENT);
+      const id = await promote(organizationId, actor);
+      const other = await user(RoleCode.CLIENT);
+      const otherId = await promote(organizationId, other);
+      await db.user.update({
+        where: { id: other.id },
+        data: { status: 'INACTIVE' },
+      });
+      const mutate = () =>
+        action === 'leave'
+          ? leave(organizationId, actor, id, 2)
+          : action === 'demote'
+            ? permission(organizationId, id, admin, 'MEMBER', 2)
+            : membershipAction(organizationId, id, action, admin, 2);
+      const count = await audits(id);
+      const denied = await mutate().expect(409);
+      expect(denied.body).toMatchObject({ code: 'LAST_EFFECTIVE_ORG_ADMIN' });
+      expect(await episode(id)).toMatchObject({
+        revision: 2,
+        status: 'ACTIVE',
+        permission: 'ORG_ADMIN',
+      });
+      expect(await audits(id)).toBe(count);
+      await db.user.update({
+        where: { id: other.id },
+        data: { status: 'ACTIVE' },
+      });
+      await mutate().expect(200);
+      expect(await episode(id)).toMatchObject({ revision: 3 });
+      expect(await episode(otherId)).toMatchObject({
+        status: 'ACTIVE',
+        permission: 'ORG_ADMIN',
+        revision: 2,
+      });
+    },
+  );
+
+  it('serializes different last-admin mutations so only one of the final two can succeed', async () => {
+    const organizationId = await organization();
+    const actor = await user(RoleCode.CLIENT);
+    const first = await promote(organizationId, actor);
+    const second = await promote(organizationId, await user(RoleCode.CLIENT));
+    const replies = await Promise.all([
+      leave(organizationId, actor, first, 2),
+      permission(organizationId, second, admin, 'MEMBER', 2),
+    ]);
+    expect(replies.map(({ status }) => status).sort()).toEqual([200, 409]);
+    expect(replies.find(({ status }) => status === 409)?.body).toMatchObject({
+      code: 'LAST_EFFECTIVE_ORG_ADMIN',
+    });
+    expect(
+      await db.organizationMembership.count({
+        where: { organizationId, status: 'ACTIVE', permission: 'ORG_ADMIN' },
+      }),
+    ).toBe(1);
+  });
+
+  it('rejects stale and missing preconditions, including changed-back permissions and a replacement leave episode', async () => {
+    const f = await fixture();
+    const { organizationId, client, clientMembership: id } = f;
+    const sharing = await readSharing(f);
+    await promote(organizationId, await user(RoleCode.CLIENT));
+    await permission(organizationId, id, admin, 'ORG_ADMIN').expect(200);
+    await permission(organizationId, id, admin, 'MEMBER', 2).expect(200);
+    const count = await audits(id);
+    await permission(organizationId, id, admin, 'MEMBER', 3).expect(200);
+    expect(await audits(id)).toBe(count);
+    for (const call of [
+      () => leave(organizationId, client, id),
+      () => permission(organizationId, id, admin, 'ORG_ADMIN'),
+      () => membershipAction(organizationId, id, 'suspend'),
+      () => membershipAction(organizationId, id, 'remove'),
+    ]) {
+      expect((await call().expect(409)).body).toMatchObject({
+        code: 'MEMBERSHIP_STALE',
+      });
+    }
+    for (const [path, actor, body, method] of [
+      [
+        `${org(organizationId)}/memberships/me/leave`,
+        client,
+        { membershipId: id },
+        'post',
+      ],
+      [
+        `${org(organizationId)}/memberships/${id}/suspend`,
+        admin,
+        decision,
+        'post',
+      ],
+      [
+        `${org(organizationId)}/memberships/${id}/remove`,
+        admin,
+        decision,
+        'post',
+      ],
+      [
+        `${adminOrg(organizationId)}/memberships/${id}/permission`,
+        admin,
+        { permission: 'ORG_ADMIN', expectedRevision: 3 },
+        'patch',
+      ],
+    ] as const)
+      await http()
+        [method](path)
+        .set(...auth(actor))
+        .send(body)
+        .expect(400);
+    expect(await audits(id)).toBe(count);
+    expect(await episode(id)).toMatchObject({
+      revision: 3,
+      permission: 'MEMBER',
+      status: 'ACTIVE',
+    });
+    expect(await readSharing(f)).toEqual(sharing);
+    expect(await relationshipStatus(f.scoped.id)).toBe('ACTIVE');
+    await leave(organizationId, client, id, 3).expect(200);
+    const replacement = await membership(organizationId, client);
+    expect(
+      (await leave(organizationId, client, id).expect(409)).body,
+    ).toMatchObject({ code: 'MEMBERSHIP_STALE' });
+    expect(await episode(replacement)).toMatchObject({
+      revision: 1,
+      status: 'ACTIVE',
+    });
+  });
+
+  it('audits authorized suspended-organization history without recording or exposing account data', async () => {
+    const organizationId = await organization();
+    const actor = await user(RoleCode.CLIENT);
+    const id = await promote(organizationId, actor);
+    const legacy = await user(RoleCode.ADMIN);
+    await history(organizationId, id, legacy).expect(403);
+    await history(organizationId, id, actor).expect(403);
+    await history(await organization(), id).expect(404);
+    const count = await audits(id);
+    await lifecycle(organizationId, 'suspend').expect(200);
+    const response = await history(organizationId, id).expect(200);
+    expect(response.body).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          action: 'ORGANIZATION_ADMIN_ASSIGNED',
+          actorUserId: admin.id,
+          targetId: id,
+          organizationId,
+          metadata: {
+            from: 'MEMBER',
+            to: 'ORG_ADMIN',
+            reason: decision.reason,
+            revision: 2,
+            authority: 'PLATFORM_ADMIN',
+          },
+        }),
+      ]),
+    );
+    expect(response.body).toHaveLength(count);
+    expect(
+      await db.auditLog.findFirstOrThrow({
+        where: {
+          targetId: id,
+          action: 'ORGANIZATION_MEMBERSHIP_HISTORY_VIEWED',
+        },
+      }),
+    ).toMatchObject({
+      actorUserId: admin.id,
+      organizationId,
+      metadata: { authority: 'PLATFORM_ADMIN' },
+    });
+    expect(await audits(id)).toBe(count + 1);
+  });
+
+  it.each(['SUSPENDED', 'DELETED'] as const)(
+    'records emergency staffing loss (%s) without ending or restoring membership grants',
+    async (cause) => {
+      const f = await fixture();
+      const id = f.counselorMembership;
+      const service = app.get(AuthService);
+      await permission(f.organizationId, id, admin, 'ORG_ADMIN').expect(200);
+      const grantCount = await db.journalShare.count({
+        where: { journalId: f.journal.id },
+      });
+      await (cause === 'SUSPENDED'
+        ? service.suspendAccount(f.counselor.id, admin.id)
+        : service.softDeleteAccount(f.counselor.id, admin.id));
+      expect(await episode(id)).toMatchObject({
+        revision: 2,
+        permission: 'ORG_ADMIN',
+        status: 'ACTIVE',
+      });
+      expect(
+        await db.auditLog.findFirstOrThrow({
+          where: {
+            targetId: id,
+            action: 'ORGANIZATION_ADMIN_ACCOUNT_INEFFECTIVE',
+          },
+        }),
+      ).toMatchObject({
+        actorUserId: admin.id,
+        organizationId: f.organizationId,
+        metadata: { cause, lastEffectiveAdmin: true, revision: 2 },
+      });
+      expect(
+        await db.journalShare.count({ where: { journalId: f.journal.id } }),
+      ).toBe(grantCount);
+      await http()
+        .get(`/counselor/diaries/${f.journal.id}`)
+        .set(...auth(f.counselor))
+        .expect(401);
+      expect(
+        (
+          await permission(f.organizationId, id, admin, 'ORG_ADMIN', 2).expect(
+            409,
+          )
+        ).body,
+      ).toMatchObject({ code: 'MEMBERSHIP_ACCOUNT_UNUSABLE' });
+      await permission(f.organizationId, id, admin, 'MEMBER', 2).expect(200);
+      await permission(
+        f.organizationId,
+        f.clientMembership,
+        admin,
+        'ORG_ADMIN',
+      ).expect(200);
+      expect(
+        await db.journalShare.count({ where: { journalId: f.journal.id } }),
+      ).toBe(grantCount);
+    },
+  );
+
   it('isolates organization administration from platform authority and diary access', async () => {
     const f = await fixture();
     const legacy = await user(RoleCode.ADMIN);
@@ -283,7 +634,13 @@ describe('isolated organization lifecycle and scoped authorization', () => {
       .get(`/counselor/diaries/${f.journal.id}`)
       .set(...auth(orgAdmin))
       .expect(404);
-    await permission(f.organizationId, membershipId, admin, 'MEMBER').expect(
+    await permission(
+      f.organizationId,
+      f.clientMembership,
+      admin,
+      'ORG_ADMIN',
+    ).expect(200);
+    await permission(f.organizationId, membershipId, admin, 'MEMBER', 2).expect(
       200,
     );
     await http()
@@ -331,6 +688,7 @@ describe('isolated organization lifecycle and scoped authorization', () => {
         await http()
           .post(`${org(f.organizationId)}/memberships/me/leave`)
           .set(...auth(f.client))
+          .send({ membershipId: f.clientMembership, expectedRevision: 1 })
           .expect(200);
       } else {
         await membershipAction(
@@ -366,6 +724,8 @@ describe('isolated organization lifecycle and scoped authorization', () => {
           f.organizationId,
           f.clientMembership,
           'remove',
+          admin,
+          2,
         ).expect(200);
       }
       expect(await membership(f.organizationId, f.client)).not.toBe(
@@ -435,6 +795,7 @@ describe('isolated organization lifecycle and scoped authorization', () => {
     await http()
       .post(`${org(f.organizationId)}/memberships/me/leave`)
       .set(...auth(dormant[2]))
+      .send({ membershipId: episodes[2], expectedRevision: 1 })
       .expect(200);
     await permission(
       f.organizationId,
@@ -508,18 +869,136 @@ describe('isolated organization lifecycle and scoped authorization', () => {
     ).toEqual(scopedOnly);
   });
 
-  async function blockedBy(pid: number) {
+  async function blockedBy(pid: number, exclude = pid, otherBlocker = pid) {
     const deadline = performance.now() + 3_000;
     do {
       const [waiter] = await db.$queryRaw<{ pid: number }[]>`
         SELECT pid FROM pg_stat_activity WHERE datname = current_database()
-          AND ${pid}::integer = ANY(pg_blocking_pids(pid))
+          AND pid <> ${exclude}::integer AND (${pid}::integer = ANY(pg_blocking_pids(pid))
+            OR ${otherBlocker}::integer = ANY(pg_blocking_pids(pid)))
       `;
       if (waiter) return waiter.pid;
       await delay(10);
     } while (performance.now() < deadline);
     throw new Error('Expected a database transaction to wait for the lock');
   }
+
+  it.each(['admit', 'promote'] as const)(
+    'serializes %s against account suspension in either lock order',
+    async (operation) => {
+      for (const suspensionFirst of [true, false]) {
+        const organizationId = await organization();
+        const target = await user(RoleCode.CLIENT);
+        const id =
+          operation === 'promote'
+            ? await membership(organizationId, target)
+            : null;
+        const mutate = () =>
+          id
+            ? permission(organizationId, id, admin, 'ORG_ADMIN')
+            : admit(organizationId, target);
+        const suspend = () =>
+          app.get(AuthService).suspendAccount(target.id, admin.id);
+        const pending: Promise<unknown>[] = [];
+        let response: Promise<request.Response> | undefined;
+        try {
+          await db.$transaction(async (tx) => {
+            const [{ pid }] = await tx.$queryRaw<
+              { pid: number }[]
+            >`SELECT pg_backend_pid() AS pid`;
+            await tx.$queryRaw`SELECT id FROM users WHERE id = ${target.id} FOR NO KEY UPDATE`;
+            if (suspensionFirst) {
+              pending.push(suspend());
+              const first = await blockedBy(pid);
+              response = mutate().then((res) => res);
+              pending.push(response);
+              await blockedBy(pid, first, first);
+            } else {
+              // Hold the target lock, queue the mutation (which locks the org), then suspension.
+              response = mutate().then((res) => res);
+              pending.push(response);
+              const first = await blockedBy(pid);
+              pending.push(suspend());
+              await blockedBy(pid, first, first);
+            }
+          });
+          await Promise.all(pending);
+        } finally {
+          await Promise.allSettled(pending);
+        }
+        expect((await response)?.status).toBe(
+          suspensionFirst ? (id ? 409 : 404) : id ? 200 : 201,
+        );
+        expect(
+          await db.organizationMembership.count({
+            where: { organizationId, userId: target.id },
+          }),
+        ).toBe(id || !suspensionFirst ? 1 : 0);
+        expect(
+          await db.auditLog.count({
+            where: {
+              organizationId,
+              action: 'ORGANIZATION_ADMIN_ACCOUNT_INEFFECTIVE',
+            },
+          }),
+        ).toBe(id && !suspensionFirst ? 1 : 0);
+      }
+    },
+  );
+
+  it('rolls back admission, permission, and staffing loss if their audit event fails, and fails closed on history reads', async () => {
+    const organizationId = await organization();
+    const actor = await user(RoleCode.CLIENT);
+    const id = await promote(organizationId, actor);
+    const candidate = await user(RoleCode.CLIENT);
+    await permission(
+      organizationId,
+      id,
+      await user(RoleCode.ADMIN),
+      'MEMBER',
+      2,
+    ).expect(403);
+    const second = await promote(organizationId, await user(RoleCode.CLIENT));
+    await db.$transaction(async (tx) => {
+      await tx.$executeRaw`CREATE FUNCTION integration_fail_governance_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.action IN ('ORGANIZATION_MEMBERSHIP_CREATED', 'ORGANIZATION_ADMIN_REVOKED', 'ORGANIZATION_ADMIN_ACCOUNT_INEFFECTIVE', 'ORGANIZATION_MEMBERSHIP_HISTORY_VIEWED') THEN
+            RAISE EXCEPTION 'Synthetic governance audit failure';
+          END IF;
+          RETURN NEW;
+        END $$`;
+      await tx.$executeRaw`CREATE TRIGGER integration_fail_governance_audit BEFORE INSERT ON audit_logs
+        FOR EACH ROW EXECUTE FUNCTION integration_fail_governance_audit()`;
+    });
+    const count = await audits(id);
+    try {
+      await admit(organizationId, candidate).expect(500);
+      await permission(organizationId, id, admin, 'MEMBER', 2).expect(500);
+      await history(organizationId, id).expect(500);
+      await expect(
+        app.get(AuthService).suspendAccount(actor.id, admin.id),
+      ).rejects.toThrow();
+      expect(await audits(id)).toBe(count);
+      expect(await episode(id)).toMatchObject({
+        revision: 2,
+        permission: 'ORG_ADMIN',
+      });
+      expect(await episode(second)).toMatchObject({
+        revision: 2,
+        permission: 'ORG_ADMIN',
+      });
+      expect(
+        await db.user.findUniqueOrThrow({ where: { id: actor.id } }),
+      ).toMatchObject({ status: 'ACTIVE' });
+      expect(
+        await db.organizationMembership.count({
+          where: { organizationId, userId: candidate.id },
+        }),
+      ).toBe(0);
+    } finally {
+      await db.$executeRaw`DROP FUNCTION integration_fail_governance_audit() CASCADE`;
+    }
+  });
 
   async function race(
     mutation: 'INSERT' | 'DELETE',

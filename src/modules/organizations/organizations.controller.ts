@@ -18,6 +18,8 @@ import type { CurrentUser } from '../users/users.service';
 import {
   CreateOrganizationDto,
   CreateOrganizationMembershipDto,
+  LeaveOrganizationMembershipDto,
+  MembershipLifecycleDto,
   OrganizationDecisionDto,
   UpdateOrganizationPermissionDto,
 } from './dto/organization.dto';
@@ -72,8 +74,9 @@ export class OrganizationsController {
   leave(
     @Req() request: AuthenticatedRequest,
     @Param('organizationId', ParseUUIDPipe) organizationId: string,
+    @Body() dto: LeaveOrganizationMembershipDto,
   ) {
-    return this.organizations.leave(request.user.userId, organizationId);
+    return this.organizations.leave(request.user.userId, organizationId, dto);
   }
 
   @Post(':organizationId/memberships/:membershipId/suspend')
@@ -82,14 +85,14 @@ export class OrganizationsController {
     @Req() request: AuthenticatedRequest,
     @Param('organizationId', ParseUUIDPipe) organizationId: string,
     @Param('membershipId', ParseUUIDPipe) membershipId: string,
-    @Body() dto: OrganizationDecisionDto,
+    @Body() dto: MembershipLifecycleDto,
   ) {
     return this.organizations.manageMembership(
       request.user.userId,
       organizationId,
       membershipId,
       'SUSPENDED',
-      dto.reason,
+      dto,
     );
   }
 
@@ -99,14 +102,14 @@ export class OrganizationsController {
     @Req() request: AuthenticatedRequest,
     @Param('organizationId', ParseUUIDPipe) organizationId: string,
     @Param('membershipId', ParseUUIDPipe) membershipId: string,
-    @Body() dto: OrganizationDecisionDto,
+    @Body() dto: MembershipLifecycleDto,
   ) {
     return this.organizations.manageMembership(
       request.user.userId,
       organizationId,
       membershipId,
       'REMOVED',
-      dto.reason,
+      dto,
     );
   }
 }
@@ -173,7 +176,7 @@ export class AdminOrganizationsController {
     return this.organizations.createMembership(
       request.user.userId,
       organizationId,
-      dto.userId,
+      dto,
     );
   }
 
@@ -188,15 +191,20 @@ export class AdminOrganizationsController {
       request.user.userId,
       organizationId,
       membershipId,
-      dto.permission,
+      dto,
     );
   }
 
   @Get(':organizationId/memberships/:membershipId/history')
   history(
+    @Req() request: AuthenticatedRequest,
     @Param('organizationId', ParseUUIDPipe) organizationId: string,
     @Param('membershipId', ParseUUIDPipe) membershipId: string,
   ) {
-    return this.organizations.membershipHistory(organizationId, membershipId);
+    return this.organizations.membershipHistory(
+      request.user.userId,
+      organizationId,
+      membershipId,
+    );
   }
 }

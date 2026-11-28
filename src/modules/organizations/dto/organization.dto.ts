@@ -2,13 +2,16 @@ import { OrganizationPermission } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import {
   IsEnum,
+  IsInt,
   IsOptional,
   IsString,
   IsUrl,
   IsUUID,
   Length,
   Matches,
+  Max,
   MaxLength,
+  Min,
 } from 'class-validator';
 
 function trim({ value }: { value: unknown }) {
@@ -56,12 +59,29 @@ export class OrganizationDecisionDto {
   reason!: string;
 }
 
-export class CreateOrganizationMembershipDto {
+export class CreateOrganizationMembershipDto extends OrganizationDecisionDto {
   @IsUUID()
   userId!: string;
 }
 
-export class UpdateOrganizationPermissionDto {
+export class MembershipLifecycleDto extends OrganizationDecisionDto {
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
+  expectedRevision!: number;
+}
+
+export class LeaveOrganizationMembershipDto {
+  @IsUUID()
+  membershipId!: string;
+
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
+  expectedRevision!: number;
+}
+
+export class UpdateOrganizationPermissionDto extends MembershipLifecycleDto {
   @IsEnum(OrganizationPermission)
   permission!: OrganizationPermission;
 }

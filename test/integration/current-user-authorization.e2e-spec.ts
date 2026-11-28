@@ -303,7 +303,7 @@ describe('isolated current-user authorization', () => {
           refreshStatus.then(() => 'finished'),
         ]),
       ).toBe('paused');
-      await auth.suspendAccount(account.user.id);
+      await auth.suspendAccount(account.user.id, account.user.id);
     } finally {
       resumeRefresh();
       try {
@@ -367,7 +367,7 @@ describe('isolated current-user authorization', () => {
         .get(`/counselor/diaries/${journal.id}`)
         .set('Authorization', bearer(counselorToken));
     expect((await readDiary()).status).toBe(200);
-    await app.get(AuthService).suspendAccount(account.user.id);
+    await app.get(AuthService).suspendAccount(account.user.id, account.user.id);
     expect(
       (await db.user.findUniqueOrThrow({ where: { id: account.user.id } }))
         .status,

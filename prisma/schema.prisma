@@ -178,6 +178,7 @@ model OrganizationMembership {
   userId String
   status MembershipStatus @default(ACTIVE)
   permission OrganizationPermission @default(MEMBER)
+  revision Int @default(1)
   addedById String?
   acceptedAt DateTime?
   joinedAt DateTime @default(now())

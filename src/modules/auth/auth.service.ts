@@ -16,6 +16,12 @@ import { RegisterDto } from './dto/register.dto';
 import { BCRYPT_HASH_ROUNDS } from './auth.constants';
 import { Prisma, RoleCode, UserStatus } from '@prisma/client';
 import { PrismaService } from '@/core/prisma/prisma.service';
+import {
+  effectiveOrgAdmin,
+  lockMembershipAccount,
+} from '../organizations/organization-context';
+
+class StaffingScopeChanged extends Error {}
 
 @Injectable()
 export class AuthService {
@@ -251,18 +257,107 @@ export class AuthService {
 
   // Internal foundation for future administration; no public suspension endpoint.
   // The same account-row lock is held during token issuance and rotation.
-  async suspendAccount(userId: string) {
-    return this.prisma.$transaction(async (tx) => {
-      const account = await this.lockAccount(tx, userId);
-      if (!account || account.deletedAt) {
-        throw new NotFoundException('User not found');
-      }
-      await tx.user.update({
-        where: { id: userId },
-        data: { status: UserStatus.SUSPENDED },
+  suspendAccount(userId: string, actorUserId: string) {
+    return this.disableAccount(userId, actorUserId, 'SUSPENDED');
+  }
+
+  // Retain the account row for membership history and audit foreign keys.
+  softDeleteAccount(userId: string, actorUserId: string) {
+    return this.disableAccount(userId, actorUserId, 'DELETED');
+  }
+
+  private async disableAccount(
+    userId: string,
+    actorUserId: string,
+    action: 'SUSPENDED' | 'DELETED',
+  ) {
+    const adminEpisodes = (tx: Prisma.TransactionClient) =>
+      tx.organizationMembership.findMany({
+        where: {
+          userId,
+          status: 'ACTIVE',
+          permission: 'ORG_ADMIN',
+          acceptedAt: { not: null },
+        },
+        select: {
+          id: true,
+          organizationId: true,
+          revision: true,
+          organization: { select: { status: true, deletedAt: true } },
+        },
       });
-      return this.revokeAllRefreshTokensInTransaction(tx, userId);
-    });
+    for (;;) {
+      try {
+        return await this.prisma.$transaction(
+          async (tx) => {
+            const ids = [
+              ...new Set(
+                (await adminEpisodes(tx)).map(
+                  (episode) => episode.organizationId,
+                ),
+              ),
+            ];
+            // Acquire all organization locks in bytewise order, then the account.
+            if (ids.length)
+              await tx.$queryRaw`
+            SELECT id FROM organizations WHERE id IN (${Prisma.join(ids)})
+            ORDER BY id COLLATE "C" FOR UPDATE`;
+            const account = await lockMembershipAccount(tx, userId);
+            if (!account || account.deletedAt)
+              throw new NotFoundException('User not found');
+            const episodes = await adminEpisodes(tx);
+            const locked = new Set(ids);
+            // A concurrent promotion may have added an organization while we waited.
+            // Restart without carrying any locks across transactions.
+            if (episodes.some((episode) => !locked.has(episode.organizationId)))
+              throw new StaffingScopeChanged();
+            await tx.user.update({
+              where: { id: userId },
+              data:
+                action === 'DELETED'
+                  ? { deletedAt: new Date() }
+                  : { status: UserStatus.SUSPENDED },
+            });
+            for (const episode of episodes) {
+              if (
+                account.status !== 'ACTIVE' ||
+                episode.organization.status !== 'ACTIVE' ||
+                episode.organization.deletedAt
+              )
+                continue;
+              const replacement = await tx.organizationMembership.findFirst({
+                where: {
+                  ...effectiveOrgAdmin,
+                  organizationId: episode.organizationId,
+                },
+                select: { id: true },
+              });
+              await tx.auditLog.create({
+                data: {
+                  actorUserId,
+                  organizationId: episode.organizationId,
+                  targetId: episode.id,
+                  targetType: 'ORGANIZATION_MEMBERSHIP',
+                  action: 'ORGANIZATION_ADMIN_ACCOUNT_INEFFECTIVE',
+                  result: 'SUCCESS',
+                  metadata: {
+                    from: 'EFFECTIVE',
+                    to: 'INEFFECTIVE',
+                    cause: action,
+                    revision: episode.revision,
+                    lastEffectiveAdmin: !replacement,
+                  },
+                },
+              });
+            }
+            return this.revokeAllRefreshTokensInTransaction(tx, userId);
+          },
+          { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+        );
+      } catch (error) {
+        if (!(error instanceof StaffingScopeChanged)) throw error;
+      }
+    }
   }
 
   async revokeAllRefreshTokens(userId: string) {

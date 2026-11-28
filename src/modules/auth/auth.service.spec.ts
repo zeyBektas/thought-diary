@@ -16,6 +16,7 @@ jest.mock('bcrypt', () => ({
 describe('AuthService', () => {
   let service: AuthService;
   const prisma = {
+    organizationMembership: { findMany: jest.fn().mockResolvedValue([]) },
     role: { findUnique: jest.fn() },
     refreshToken: {
       create: jest.fn(),
@@ -191,7 +192,9 @@ describe('AuthService', () => {
   it('suspends a user and revokes refresh tokens in one locked transaction', async () => {
     prisma.user.update.mockResolvedValue({});
     prisma.refreshToken.updateMany.mockResolvedValue({ count: 2 });
-    await expect(service.suspendAccount('user-id')).resolves.toEqual({
+    await expect(
+      service.suspendAccount('user-id', 'admin-id'),
+    ).resolves.toEqual({
       count: 2,
     });
     expect(prisma.$queryRaw).toHaveBeenCalled();

@@ -12,6 +12,23 @@ export const activeOrganizationMembership = {
   user: { status: 'ACTIVE', deletedAt: null },
 } satisfies Prisma.OrganizationMembershipWhereInput;
 
+export const effectiveOrgAdmin = {
+  ...activeOrganizationMembership,
+  permission: 'ORG_ADMIN',
+  organization: { status: 'ACTIVE', deletedAt: null },
+} satisfies Prisma.OrganizationMembershipWhereInput;
+
+export async function lockMembershipAccount(
+  tx: Prisma.TransactionClient,
+  id: string,
+) {
+  const [account] = await tx.$queryRaw<
+    { status: string; deletedAt: Date | null; emailVerifiedAt: Date | null }[]
+  >`SELECT status, "deletedAt", "emailVerifiedAt" FROM users
+    WHERE id = ${id} FOR NO KEY UPDATE`;
+  return account;
+}
+
 const activeOrganization = {
   status: 'ACTIVE',
   deletedAt: null,

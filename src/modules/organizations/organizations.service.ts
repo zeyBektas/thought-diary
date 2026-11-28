@@ -11,9 +11,17 @@ import {
   OrganizationStatus,
   Prisma,
 } from '@prisma/client';
-import type { CreateOrganizationDto } from './dto/organization.dto';
+import type {
+  CreateOrganizationDto,
+  CreateOrganizationMembershipDto,
+  LeaveOrganizationMembershipDto,
+  MembershipLifecycleDto,
+  UpdateOrganizationPermissionDto,
+} from './dto/organization.dto';
 import {
+  effectiveOrgAdmin,
   isCurrentPlatformAdmin,
+  lockMembershipAccount,
   lockOrganization,
   requireActiveOrganization,
   requireActiveOrganizationMember,
@@ -45,6 +53,7 @@ const membershipSelect = {
   userId: true,
   status: true,
   permission: true,
+  revision: true,
   acceptedAt: true,
   joinedAt: true,
   leftAt: true,
@@ -70,6 +79,18 @@ const membershipActions = {
 } as const;
 
 type MembershipEndStatus = keyof typeof membershipActions;
+
+function membershipConflict(code: string, message: string): never {
+  throw new ConflictException({ statusCode: 409, code, message });
+}
+
+function requireRevision(actual: number, expected: number) {
+  if (actual !== expected)
+    membershipConflict(
+      'MEMBERSHIP_STALE',
+      'The confirmed membership has changed',
+    );
+}
 
 function isUniqueConflict(error: unknown) {
   return (
@@ -215,17 +236,20 @@ export class OrganizationsService {
   async createMembership(
     actorId: string,
     organizationId: string,
-    userId: string,
+    { userId, reason }: CreateOrganizationMembershipDto,
   ) {
     try {
       return await this.transaction(async (tx) => {
         await this.lockActiveOrganization(tx, organizationId, 'exclusive');
         await this.requirePlatformAdmin(tx, actorId);
-        const user = await tx.user.findUnique({
-          where: { id: userId, status: 'ACTIVE', deletedAt: null },
-          select: { id: true },
-        });
-        if (!user) throw new NotFoundException('Active user not found');
+        const target = await lockMembershipAccount(tx, userId);
+        if (!target || target.status !== 'ACTIVE' || target.deletedAt)
+          throw new NotFoundException('Active user not found');
+        if (!target.emailVerifiedAt)
+          membershipConflict(
+            'MEMBERSHIP_EMAIL_UNVERIFIED',
+            'A verified email is required',
+          );
 
         // Stage 4 admissions are explicitly accepted by the Platform Admin.
         const now = new Date();
@@ -246,14 +270,24 @@ export class OrganizationsService {
           actorId,
           organizationId,
           'ORGANIZATION_MEMBERSHIP_CREATED',
-          { to: membership.status, permission: membership.permission },
+          {
+            from: null,
+            to: membership.status,
+            permission: membership.permission,
+            reason,
+            revision: membership.revision,
+            authority: 'PLATFORM_ADMIN',
+          },
           membership.id,
         );
         return membership;
       });
     } catch (error) {
       if (isUniqueConflict(error))
-        throw new ConflictException('A current membership already exists');
+        membershipConflict(
+          'MEMBERSHIP_ALREADY_CURRENT',
+          'A current membership already exists',
+        );
       throw error;
     }
   }
@@ -262,7 +296,7 @@ export class OrganizationsService {
     actorId: string,
     organizationId: string,
     membershipId: string,
-    permission: OrganizationPermission,
+    { permission, reason, expectedRevision }: UpdateOrganizationPermissionDto,
   ) {
     return this.transaction(async (tx) => {
       await this.lockActiveOrganization(tx, organizationId, 'exclusive');
@@ -272,18 +306,30 @@ export class OrganizationsService {
         organizationId,
         membershipId,
       );
+      requireRevision(membership.revision, expectedRevision);
       if (
         membership.status !== MembershipStatus.ACTIVE ||
         !membership.acceptedAt
       )
-        throw new ConflictException(
+        membershipConflict(
+          'MEMBERSHIP_INVALID_TRANSITION',
           'An accepted active membership is required',
         );
+      if (permission === OrganizationPermission.ORG_ADMIN) {
+        const target = await lockMembershipAccount(tx, membership.userId);
+        if (!target || target.status !== 'ACTIVE' || target.deletedAt)
+          membershipConflict(
+            'MEMBERSHIP_ACCOUNT_UNUSABLE',
+            'An active account is required to assign Organization Admin',
+          );
+      }
       if (membership.permission === permission) return membership;
+      if (permission === OrganizationPermission.MEMBER)
+        await this.requireAdminReplacement(tx, organizationId, membership.id);
 
       const updated = await tx.organizationMembership.update({
         where: { id: membership.id },
-        data: { permission },
+        data: { permission, revision: { increment: 1 } },
         select: membershipDirectorySelect,
       });
       await this.audit(
@@ -293,32 +339,54 @@ export class OrganizationsService {
         permission === OrganizationPermission.ORG_ADMIN
           ? 'ORGANIZATION_ADMIN_ASSIGNED'
           : 'ORGANIZATION_ADMIN_REVOKED',
-        { from: membership.permission, to: permission },
+        {
+          from: membership.permission,
+          to: permission,
+          reason,
+          revision: updated.revision,
+          authority: 'PLATFORM_ADMIN',
+        },
         membership.id,
       );
       return updated;
     });
   }
 
-  async membershipHistory(organizationId: string, membershipId: string) {
-    await this.findMembership(this.prisma, organizationId, membershipId);
-    return this.prisma.auditLog.findMany({
-      where: {
+  membershipHistory(
+    actorId: string,
+    organizationId: string,
+    membershipId: string,
+  ) {
+    return this.transaction(async (tx) => {
+      await this.requirePlatformAdmin(tx, actorId);
+      await this.findMembership(tx, organizationId, membershipId);
+      const history = await tx.auditLog.findMany({
+        where: {
+          organizationId,
+          targetId: membershipId,
+          targetType: 'ORGANIZATION_MEMBERSHIP',
+        },
+        select: {
+          id: true,
+          actorUserId: true,
+          action: true,
+          targetId: true,
+          organizationId: true,
+          result: true,
+          metadata: true,
+          createdAt: true,
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      });
+      await this.audit(
+        tx,
+        actorId,
         organizationId,
-        targetId: membershipId,
-        targetType: 'ORGANIZATION_MEMBERSHIP',
-      },
-      select: {
-        id: true,
-        actorUserId: true,
-        action: true,
-        targetId: true,
-        organizationId: true,
-        result: true,
-        metadata: true,
-        createdAt: true,
-      },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        'ORGANIZATION_MEMBERSHIP_HISTORY_VIEWED',
+        { authority: 'PLATFORM_ADMIN' },
+        membershipId,
+      );
+      return history;
     });
   }
 
@@ -327,7 +395,7 @@ export class OrganizationsService {
     organizationId: string,
     membershipId: string,
     status: Exclude<MembershipEndStatus, 'LEFT'>,
-    reason: string,
+    { reason, expectedRevision }: MembershipLifecycleDto,
   ) {
     return this.transaction(async (tx) => {
       await this.lockActiveOrganization(tx, organizationId, 'exclusive');
@@ -348,18 +416,33 @@ export class OrganizationsService {
         throw new ForbiddenException(
           'Only Platform Admins can manage an Organization Admin membership',
         );
+      requireRevision(membership.revision, expectedRevision);
       const isCurrent =
         membership.status === MembershipStatus.ACTIVE ||
         (status === MembershipStatus.REMOVED &&
           membership.status === MembershipStatus.SUSPENDED);
       if (!isCurrent)
-        throw new ConflictException('Membership cannot make this transition');
+        membershipConflict(
+          'MEMBERSHIP_INVALID_TRANSITION',
+          'Membership cannot make this transition',
+        );
 
-      return this.endMembership(tx, actorId, membership, status, reason);
+      return this.endMembership(
+        tx,
+        actorId,
+        membership,
+        status,
+        platformAdmin ? 'PLATFORM_ADMIN' : 'ORG_ADMIN',
+        reason,
+      );
     });
   }
 
-  leave(actorId: string, organizationId: string) {
+  leave(
+    actorId: string,
+    organizationId: string,
+    { membershipId, expectedRevision }: LeaveOrganizationMembershipDto,
+  ) {
     return this.transaction(async (tx) => {
       await this.lockActiveOrganization(tx, organizationId, 'exclusive');
       const { id } = await requireActiveOrganizationMember(
@@ -367,8 +450,20 @@ export class OrganizationsService {
         organizationId,
         actorId,
       );
+      if (id !== membershipId.toLowerCase())
+        membershipConflict(
+          'MEMBERSHIP_STALE',
+          'The confirmed membership has changed',
+        );
       const membership = await this.findMembership(tx, organizationId, id);
-      return this.endMembership(tx, actorId, membership, MembershipStatus.LEFT);
+      requireRevision(membership.revision, expectedRevision);
+      return this.endMembership(
+        tx,
+        actorId,
+        membership,
+        MembershipStatus.LEFT,
+        'SELF',
+      );
     });
   }
 
@@ -382,13 +477,20 @@ export class OrganizationsService {
       status: MembershipStatus;
     },
     status: MembershipEndStatus,
+    authority: 'SELF' | 'PLATFORM_ADMIN' | 'ORG_ADMIN',
     reason?: string,
   ) {
+    await this.requireAdminReplacement(
+      tx,
+      membership.organizationId,
+      membership.id,
+    );
     const now = new Date();
     const updated = await tx.organizationMembership.update({
       where: { id: membership.id },
       data: {
         status,
+        revision: { increment: 1 },
         ...(status === MembershipStatus.LEFT ? { leftAt: now } : {}),
         ...(status === MembershipStatus.REMOVED ? { removedAt: now } : {}),
       },
@@ -407,12 +509,32 @@ export class OrganizationsService {
       {
         from: membership.status,
         to: status,
+        revision: updated.revision,
+        authority,
         ...(reason && { reason }),
         ...revocations,
       },
       membership.id,
     );
     return updated;
+  }
+
+  private async requireAdminReplacement(
+    tx: Prisma.TransactionClient,
+    organizationId: string,
+    membershipId: string,
+  ) {
+    // The organization lock also serializes account-driven losses for effective admins.
+    const admins = await tx.organizationMembership.findMany({
+      where: { ...effectiveOrgAdmin, organizationId },
+      select: { id: true },
+      take: 2,
+    });
+    if (admins.length === 1 && admins[0].id === membershipId)
+      membershipConflict(
+        'LAST_EFFECTIVE_ORG_ADMIN',
+        'Assign another effective Organization Admin first',
+      );
   }
 
   private async findMembership(
