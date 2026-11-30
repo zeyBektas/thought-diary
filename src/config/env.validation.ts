@@ -1,5 +1,7 @@
 import * as Joi from 'joi';
 
+export const DEFAULT_HOST = '127.0.0.1';
+
 const localMailRefusal =
   'MAIL_DELIVERY=local is only allowed when NODE_ENV is explicitly development or test';
 
@@ -9,6 +11,12 @@ export const validationSchema = Joi.object({
     .default('development'),
 
   PORT: Joi.number().default(5000),
+
+  // Interface the HTTP server listens on: an IP address or hostname. Loopback
+  // by default, so the API is reachable only from this machine unless a
+  // deployment sets HOST explicitly (for example 0.0.0.0 inside a container).
+  // Invalid values (ports, URLs, CIDR ranges) are rejected at startup.
+  HOST: Joi.string().hostname().default(DEFAULT_HOST),
 
   DATABASE_URL: Joi.string().required(),
 

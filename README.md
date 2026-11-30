@@ -61,6 +61,12 @@ $ npm run start:dev
 $ npm run start:prod
 ```
 
+The API listens on `HOST:PORT`. `HOST` defaults to `127.0.0.1`, so a
+development server is reachable only from this machine. Set `HOST` explicitly
+where other machines must connect (for example `HOST=0.0.0.0` inside a
+container). An invalid value, such as one with a port or scheme, stops startup
+instead of falling back.
+
 ## Run tests
 
 ```bash

@@ -1,8 +1,9 @@
 import { ValidationPipe } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 
-async function bootstrap() {
+export async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
   app.enableCors({
@@ -17,9 +18,19 @@ async function bootstrap() {
     }),
   );
 
-  await app.listen(process.env.PORT ?? 5000);
+  // Both values are validated at startup; HOST defaults to loopback
+  // (see src/config/env.validation.ts).
+  const config = app.get(ConfigService);
+  await app.listen(
+    config.getOrThrow<number>('PORT'),
+    config.getOrThrow<string>('HOST'),
+  );
+  return app;
 }
-bootstrap().catch((error: unknown) => {
-  console.error('Application startup failed:', error);
-  process.exit(1);
-});
+
+if (require.main === module) {
+  bootstrap().catch((error: unknown) => {
+    console.error('Application startup failed:', error);
+    process.exit(1);
+  });
+}
