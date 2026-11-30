@@ -13,6 +13,7 @@
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
     "provision:counselor": "node -r ts-node/register -r tsconfig-paths/register prisma/provision-counselor.ts",
+    "bootstrap:platform-admin": "node -r ts-node/register -r tsconfig-paths/register prisma/bootstrap-platform-admin.ts",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
     "test": "jest",
     "test:watch": "jest --watch",

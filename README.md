@@ -143,6 +143,40 @@ An authorized operator should run this as a separate, one-off operation with pro
 
 The command requires the existing `COUNSELOR` role, creates a counselor using the same password hashing convention as registration, and does not change an existing account. An existing counselor is reported as already provisioned; an email belonging to another role fails safely.
 
+## Bootstrap the first Platform Admin
+
+No route, startup step, migration, or seed ever assigns `PLATFORM_ADMIN`; the standard role seed only defines the role. A trusted operator establishes the first Platform Admin explicitly, after every migration has been applied and the standard role seed has run:
+
+```bash
+npm run bootstrap:platform-admin -- --email <exact-account-email> --reason "<single-line reason>"
+# or: --user-id <account-uuid>
+```
+
+Exactly one identifier and a reason (1-500 code points, single line, same rules as governance reasons) are required; there is no default target. The command:
+
+- refuses unless the schema is ready (every repository migration applied, `user_roles`/`audit_logs` and the active-assignment index present) and the `PLATFORM_ADMIN` role is defined; it never creates the role itself;
+- refuses a missing account, a suspended, inactive, or soft-deleted account, and an account without a verified email;
+- refuses when any other effective Platform Admin (active assignment on an active, non-deleted account) exists, so it cannot add further admins, and refuses an account whose Platform Admin assignment was previously revoked;
+- never reads or changes legacy `ADMIN` (or any other) assignments, and creates no organization, membership, counselor profile or approval, relationship, or journal share;
+- in one transaction, locks the role row and then the account (serializing concurrent runs with each other and with account suspension or deletion), adds one `PLATFORM_ADMIN` assignment with no assigning user, and writes a `PLATFORM_ADMIN_BOOTSTRAPPED` audit event; if either write fails, neither is kept;
+- is idempotent: rerunning for the same account reports it as already a Platform Admin and writes nothing.
+
+`audit_logs.actorUserId` must reference an account, and no Platform Admin exists to act. The bootstrap event therefore names the bootstrapped account as both actor and target and states in its metadata that an operator command performed it (`authority: OPERATOR_BOOTSTRAP`, `performedBy: OPERATOR_COMMAND`, `actorIsTarget: true`), together with the reason and the created assignment ID. Output contains only fixed messages and the account and audit IDs, never emails, connection strings, or secrets. Run the command from the backend directory so it uses that environment's `.env`, and double-check which database it points to before running it.
+
+### Development counselor recovery
+
+A counselor account created before the counselor approval workflow keeps its `COUNSELOR` role after migration but has no approved counselor profile, so it is not counselor-eligible. `provision:counselor` reports such an account as already provisioned and does not change it. Recover it only through the normal workflow, never by editing data directly:
+
+1. After a separately approved migration step and a backup of the development volume, apply the full migration history (`npx prisma migrate deploy`), then run the standard seed (`npx prisma db seed`) so the `PLATFORM_ADMIN` role is defined.
+2. Bootstrap the explicitly chosen Platform Admin with the command above.
+3. Sign in as that Platform Admin.
+4. Sign in as the existing counselor and submit a counselor application (`/counselor-application` in the web app, or `POST /counselor-applications`). This creates a `PENDING` profile and reuses the existing `COUNSELOR` assignment.
+5. As the Platform Admin, review and approve it (`/admin/counselors`, or `POST /admin/counselors/:id/approve`).
+6. Verify that `GET /auth/me` for the counselor reports `counselorEligible: true` and that the counselor dashboard loads.
+7. Confirm that nothing was restored automatically: the counselor has no journal shares and no relationships it did not have before. Clients must reconnect and share entries explicitly.
+
+The bootstrap requires a verified email. Verification currently cannot complete because no email provider is configured (`MailDelivery` rejects every message), and no development account is verified. Step 2 is therefore blocked until an email delivery adapter exists; do not set `emailVerifiedAt` by hand to get around it. Counselor application and approval themselves do not require a verified email.
+
 ## Organization invitations
 
 Current Platform Admins and effective Organization Admins in the named organization can manage invitations under `/organizations/:organizationId/invitations`: `POST` to create, `GET` to list, `GET /:invitationId` to inspect, and `POST /:invitationId/resend` or `/revoke`. A Platform Admin can still inspect or revoke while the organization is suspended. Pending invitations expire after seven days; resend rotates the secret without changing the deadline.
