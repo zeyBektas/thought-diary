@@ -466,6 +466,150 @@ describe('isolated organization lifecycle and scoped authorization', () => {
     });
   });
 
+  it('treats same-value permission requests as no-ops only after authority, identity and revision checks', async () => {
+    const f = await fixture();
+    const { organizationId, clientMembership, counselorMembership } = f;
+    await promote(organizationId, await user(RoleCode.CLIENT));
+    await permission(
+      organizationId,
+      counselorMembership,
+      admin,
+      'ORG_ADMIN',
+    ).expect(200);
+    const snapshot = async () => ({
+      episodes: await db.organizationMembership.findMany({
+        where: { id: { in: [clientMembership, counselorMembership] } },
+        orderBy: { id: 'asc' },
+      }),
+      audits:
+        (await audits(clientMembership)) + (await audits(counselorMembership)),
+      grants: await db.journalShare.findMany({ orderBy: { id: 'asc' } }),
+      relationships: await db.careRelationship.findMany({
+        where: { id: { in: [f.scoped.id, f.independent.id, f.other.id] } },
+        orderBy: { id: 'asc' },
+      }),
+    });
+    const before = await snapshot();
+    const expectUnchanged = async () =>
+      expect(await snapshot()).toEqual(before);
+
+    // 1-2: same value on usable accounts.
+    expect(
+      (
+        await permission(
+          organizationId,
+          clientMembership,
+          admin,
+          'MEMBER',
+        ).expect(200)
+      ).body,
+    ).toMatchObject({
+      id: clientMembership,
+      revision: 1,
+      permission: 'MEMBER',
+    });
+    expect(
+      (
+        await permission(
+          organizationId,
+          counselorMembership,
+          admin,
+          'ORG_ADMIN',
+          2,
+        ).expect(200)
+      ).body,
+    ).toMatchObject({
+      id: counselorMembership,
+      revision: 2,
+      permission: 'ORG_ADMIN',
+    });
+    await expectUnchanged();
+
+    // 4: a stale revision is not hidden by the same-value path.
+    expect(
+      (
+        await permission(
+          organizationId,
+          counselorMembership,
+          admin,
+          'ORG_ADMIN',
+          1,
+        ).expect(409)
+      ).body,
+    ).toMatchObject({ code: 'MEMBERSHIP_STALE' });
+    // 5: unauthorized actors are refused before any no-op.
+    const orgAdmin = await user(RoleCode.CLIENT);
+    await promote(organizationId, orgAdmin);
+    const before5 = await snapshot();
+    for (const actor of [orgAdmin, await user(RoleCode.ADMIN), f.client])
+      await permission(
+        organizationId,
+        counselorMembership,
+        actor,
+        'ORG_ADMIN',
+        2,
+      ).expect(403);
+    // Episode identity and organization ownership still apply.
+    await permission(
+      f.otherOrganizationId,
+      counselorMembership,
+      admin,
+      'ORG_ADMIN',
+      2,
+    ).expect(404);
+    expect(await snapshot()).toEqual(before5);
+
+    // 3: same value on an unusable account.
+    await db.user.update({
+      where: { id: f.counselor.id },
+      data: { status: 'SUSPENDED' },
+    });
+    const before3 = await snapshot();
+    expect(
+      (
+        await permission(
+          organizationId,
+          counselorMembership,
+          admin,
+          'ORG_ADMIN',
+          2,
+        ).expect(200)
+      ).body,
+    ).toMatchObject({ revision: 2, permission: 'ORG_ADMIN' });
+    expect(await snapshot()).toEqual(before3);
+
+    // 7: actual demotion of an unusable account is allowed and changes only the permission.
+    expect(
+      (
+        await permission(
+          organizationId,
+          counselorMembership,
+          admin,
+          'MEMBER',
+          2,
+        ).expect(200)
+      ).body,
+    ).toMatchObject({ revision: 3, permission: 'MEMBER', status: 'ACTIVE' });
+    const after7 = await snapshot();
+    expect(after7.grants).toEqual(before3.grants);
+    expect(after7.relationships).toEqual(before3.relationships);
+    expect(after7.audits).toBe(before3.audits + 1);
+
+    // 6: actual promotion of an unusable account is refused without side effects.
+    expect(
+      (
+        await permission(
+          organizationId,
+          counselorMembership,
+          admin,
+          'ORG_ADMIN',
+          3,
+        ).expect(409)
+      ).body,
+    ).toMatchObject({ code: 'MEMBERSHIP_ACCOUNT_UNUSABLE' });
+    expect(await snapshot()).toEqual(after7);
+  });
+
   it('audits authorized suspended-organization history without recording or exposing account data', async () => {
     const organizationId = await organization();
     const actor = await user(RoleCode.CLIENT);
@@ -550,14 +694,25 @@ describe('isolated organization lifecycle and scoped authorization', () => {
         .get(`/counselor/diaries/${f.journal.id}`)
         .set(...auth(f.counselor))
         .expect(401);
+      // Same-value ORG_ADMIN on an unusable account is a documented no-op.
+      const audited = await audits(id);
       expect(
         (
           await permission(f.organizationId, id, admin, 'ORG_ADMIN', 2).expect(
+            200,
+          )
+        ).body,
+      ).toMatchObject({ id, revision: 2, permission: 'ORG_ADMIN' });
+      expect(await audits(id)).toBe(audited);
+      await permission(f.organizationId, id, admin, 'MEMBER', 2).expect(200);
+      // An actual promotion of an unusable account is still refused.
+      expect(
+        (
+          await permission(f.organizationId, id, admin, 'ORG_ADMIN', 3).expect(
             409,
           )
         ).body,
       ).toMatchObject({ code: 'MEMBERSHIP_ACCOUNT_UNUSABLE' });
-      await permission(f.organizationId, id, admin, 'MEMBER', 2).expect(200);
       await permission(
         f.organizationId,
         f.clientMembership,

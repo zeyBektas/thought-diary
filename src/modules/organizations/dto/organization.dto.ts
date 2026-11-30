@@ -13,6 +13,7 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
+import { CodePointLength } from '../../../common/validation/code-point-length';
 
 function trim({ value }: { value: unknown }) {
   return typeof value === 'string' ? value.trim() : value;
@@ -52,9 +53,10 @@ export class CreateOrganizationDto {
 }
 
 export class OrganizationDecisionDto {
+  // Validated after trimming: 1-500 Unicode code points (see CodePointLength).
   @Transform(trim)
   @IsString()
-  @Length(1, 500)
+  @CodePointLength(1, 500)
   @Matches(singleLine, { message: 'reason must be single-line plain text' })
   reason!: string;
 }

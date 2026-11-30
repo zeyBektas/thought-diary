@@ -306,6 +306,9 @@ export class OrganizationsService {
         organizationId,
         membershipId,
       );
+      // Order: authority, episode identity, revision and episode state apply to
+      // every request; a same-value request then returns unchanged (no revision,
+      // audit, relationship or grant change) before change-only checks run.
       requireRevision(membership.revision, expectedRevision);
       if (
         membership.status !== MembershipStatus.ACTIVE ||
@@ -315,6 +318,7 @@ export class OrganizationsService {
           'MEMBERSHIP_INVALID_TRANSITION',
           'An accepted active membership is required',
         );
+      if (membership.permission === permission) return membership;
       if (permission === OrganizationPermission.ORG_ADMIN) {
         const target = await lockMembershipAccount(tx, membership.userId);
         if (!target || target.status !== 'ACTIVE' || target.deletedAt)
@@ -323,7 +327,6 @@ export class OrganizationsService {
             'An active account is required to assign Organization Admin',
           );
       }
-      if (membership.permission === permission) return membership;
       if (permission === OrganizationPermission.MEMBER)
         await this.requireAdminReplacement(tx, organizationId, membership.id);
 
