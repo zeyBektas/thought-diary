@@ -20,6 +20,7 @@ import {
   effectiveOrgAdmin,
   lockMembershipAccount,
 } from '../organizations/organization-context';
+import { revokeAccountGrants } from '../diaries/account-share-revocation';
 
 class StaffingScopeChanged extends Error {}
 
@@ -318,6 +319,9 @@ export class AuthService {
                   ? { deletedAt: new Date() }
                   : { status: UserStatus.SUSPENDED },
             });
+            // Suspension keeps grants (unusable while ineligible). Soft deletion
+            // revokes them permanently, in the same transaction as the deletion.
+            if (action === 'DELETED') await revokeAccountGrants(tx, userId);
             for (const episode of episodes) {
               if (
                 account.status !== 'ACTIVE' ||

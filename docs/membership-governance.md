@@ -78,11 +78,36 @@ reasons. It revokes refresh tokens and records
 the same transaction, with `cause`, `revision`, and `lastEffectiveAdmin`.
 There is no public account administration or restoration endpoint here.
 
-Account suspension retains existing grants, which are unusable while the
-account is ineligible. Membership ending and organization suspension revoke
-their scoped grants; rejoin, reactivation, and any future reviewed account
-restoration do not recreate deleted grants. Organization permission never
-grants diary access.
+## Account state and journal grants
+
+| Account state                          | Journal grants                                                    |
+| -------------------------------------- | ----------------------------------------------------------------- |
+| `ACTIVE`                               | Usable only when every other authorization condition is satisfied |
+| `SUSPENDED`                            | Retained, but unusable while suspended                            |
+| `INACTIVE` (deactivated)               | Retained, but unusable while inactive                             |
+| Soft-deleted (`deletedAt` is non-null) | Permanently revoked                                               |
+
+Suspended and inactive accounts are excluded by query-time eligibility checks
+on both the journal owner and the counselor; their grant rows are not changed.
+There is no deactivation service; `INACTIVE` is honored wherever accounts are
+read.
+
+Soft deletion, in the same transaction that sets `deletedAt`, locks every care
+relationship in which the account is the client or the counselor (bytewise ID
+order, after the organization and account locks above) and deletes every
+journal grant on those relationships and on journals the account owns. This
+covers grants on the account's own journals and grants it received as a
+counselor, across independent and organization relationships. Journals, their
+content and ownership, relationship rows and their status, memberships, and
+audit history are preserved. If any step fails, neither the deletion nor the
+revocation is committed. Share writers re-check client and counselor
+eligibility after acquiring relationship locks, so a write waiting on one of
+these locks observes the deletion.
+
+Membership ending and organization suspension revoke their scoped grants.
+Rejoin, organization reactivation, and any future account restoration do not
+recreate deleted grants. Account restoration is not implemented. Organization
+permission never grants diary access.
 
 Stage 4.3c must send the required bodies and consume conflict codes before
 switching existing frontend membership write flows to this backend. Do not

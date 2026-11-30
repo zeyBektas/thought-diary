@@ -24,6 +24,7 @@ describe('AuthService', () => {
       updateMany: jest.fn(),
     },
     user: { update: jest.fn() },
+    journalShare: { deleteMany: jest.fn() },
     $queryRaw: jest.fn(),
     $transaction: jest.fn(),
   };
@@ -206,6 +207,47 @@ describe('AuthService', () => {
       where: { userId: 'user-id', revokedAt: null },
       data: { revokedAt: expect.any(Date) as Date },
     });
+  });
+
+  it('retains journal grants when suspending an account', async () => {
+    prisma.user.update.mockResolvedValue({});
+    prisma.refreshToken.updateMany.mockResolvedValue({ count: 0 });
+    await service.suspendAccount('user-id', 'admin-id');
+    expect(prisma.journalShare.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('soft-deletes an account and revokes its grants in both directions in the same transaction', async () => {
+    prisma.user.update.mockResolvedValue({});
+    prisma.journalShare.deleteMany.mockResolvedValue({ count: 3 });
+    prisma.refreshToken.updateMany.mockResolvedValue({ count: 1 });
+    await expect(
+      service.softDeleteAccount('user-id', 'admin-id'),
+    ).resolves.toEqual({ count: 1 });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 'user-id' },
+      data: { deletedAt: expect.any(Date) as Date },
+    });
+    expect(prisma.journalShare.deleteMany).toHaveBeenCalledWith({
+      where: {
+        OR: [
+          { relationship: { clientId: 'user-id' } },
+          { relationship: { counselorId: 'user-id' } },
+          { journal: { userId: 'user-id' } },
+        ],
+      },
+    });
+  });
+
+  it('does not delete the account if grant revocation fails', async () => {
+    prisma.user.update.mockResolvedValue({});
+    prisma.journalShare.deleteMany.mockRejectedValue(
+      new Error('revocation failed'),
+    );
+    await expect(
+      service.softDeleteAccount('user-id', 'admin-id'),
+    ).rejects.toThrow('revocation failed');
+    expect(prisma.refreshToken.updateMany).not.toHaveBeenCalled();
   });
 
   it('does not persist a refresh token if the account is suspended while login is in progress', async () => {

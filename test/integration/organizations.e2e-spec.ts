@@ -511,7 +511,7 @@ describe('isolated organization lifecycle and scoped authorization', () => {
   });
 
   it.each(['SUSPENDED', 'DELETED'] as const)(
-    'records emergency staffing loss (%s) without ending or restoring membership grants',
+    'records emergency staffing loss (%s) without ending membership; suspension retains grants and deletion revokes them',
     async (cause) => {
       const f = await fixture();
       const id = f.counselorMembership;
@@ -540,9 +540,12 @@ describe('isolated organization lifecycle and scoped authorization', () => {
         organizationId: f.organizationId,
         metadata: { cause, lastEffectiveAdmin: true, revision: 2 },
       });
+      // Suspension keeps grants (unusable); soft deletion revokes them permanently.
+      const remaining = cause === 'SUSPENDED' ? grantCount : 0;
+      expect(grantCount).toBeGreaterThan(0);
       expect(
         await db.journalShare.count({ where: { journalId: f.journal.id } }),
-      ).toBe(grantCount);
+      ).toBe(remaining);
       await http()
         .get(`/counselor/diaries/${f.journal.id}`)
         .set(...auth(f.counselor))
@@ -563,9 +566,224 @@ describe('isolated organization lifecycle and scoped authorization', () => {
       ).expect(200);
       expect(
         await db.journalShare.count({ where: { journalId: f.journal.id } }),
-      ).toBe(grantCount);
+      ).toBe(remaining);
     },
   );
+
+  describe('account soft deletion and journal grants', () => {
+    async function approvedCounselor() {
+      const counselor = await user(RoleCode.COUNSELOR);
+      await db.counselorProfile.create({
+        data: { userId: counselor.id, approvalStatus: 'APPROVED' },
+      });
+      return counselor;
+    }
+    function relate(client: Identity, counselor: Identity) {
+      return db.careRelationship.create({
+        data: {
+          clientId: client.id,
+          counselorId: counselor.id,
+          status: 'ACTIVE',
+        },
+      });
+    }
+    function sharedJournal(
+      owner: Identity,
+      relationshipIds: string[],
+      text: string,
+    ) {
+      return db.journal.create({
+        data: {
+          userId: owner.id,
+          entryType: 'FREE_JOURNAL',
+          visibility: 'COUNSELOR',
+          content: { text },
+          shares: {
+            create: relationshipIds.map((relationshipId) => ({
+              relationshipId,
+            })),
+          },
+        },
+      });
+    }
+    const grants = (journalId: string) =>
+      db.journalShare.findMany({
+        where: { journalId },
+        select: { id: true, relationshipId: true },
+        orderBy: { id: 'asc' },
+      });
+    const read = (counselor: Identity, journalId: string) =>
+      http()
+        .get(`/counselor/diaries/${journalId}`)
+        .set(...auth(counselor));
+    const relationshipStates = (ids: string[]) =>
+      db.careRelationship.findMany({
+        where: { id: { in: ids } },
+        select: { id: true, status: true, endedAt: true },
+        orderBy: { id: 'asc' },
+      });
+
+    it('revokes every grant on journals owned by the deleted account and keeps the journals and unrelated grants', async () => {
+      const f = await fixture();
+      const secondCounselor = await approvedCounselor();
+      const second = await relate(f.client, secondCounselor);
+      const owned = await sharedJournal(
+        f.client,
+        [second.id, f.independent.id],
+        'Second owned entry',
+      );
+      const otherClient = await user(RoleCode.CLIENT);
+      const unrelatedRelationship = await relate(otherClient, f.counselor);
+      const unrelated = await sharedJournal(
+        otherClient,
+        [unrelatedRelationship.id],
+        'Unrelated entry',
+      );
+      const unrelatedGrants = await grants(unrelated.id);
+      const relationshipIds = [
+        f.scoped.id,
+        f.independent.id,
+        f.other.id,
+        second.id,
+      ];
+      const relationshipsBefore = await relationshipStates(relationshipIds);
+      await read(f.counselor, f.journal.id).expect(200);
+
+      await app.get(AuthService).softDeleteAccount(f.client.id, admin.id);
+
+      expect(await grants(f.journal.id)).toEqual([]);
+      expect(await grants(owned.id)).toEqual([]);
+      expect(await grants(unrelated.id)).toEqual(unrelatedGrants);
+      for (const journal of [f.journal, owned])
+        expect(
+          await db.journal.findUniqueOrThrow({ where: { id: journal.id } }),
+        ).toMatchObject({
+          userId: f.client.id,
+          content: journal.content,
+          deletedAt: null,
+        });
+      // Relationship lifecycle is not rewritten; only grants are removed.
+      expect(await relationshipStates(relationshipIds)).toEqual(
+        relationshipsBefore,
+      );
+      expect(
+        await db.user.findUniqueOrThrow({ where: { id: f.client.id } }),
+      ).toMatchObject({
+        deletedAt: expect.any(Date) as Date,
+      });
+      await read(f.counselor, f.journal.id).expect(404);
+      await read(secondCounselor, owned.id).expect(404);
+      await read(f.counselor, unrelated.id).expect(200);
+    });
+
+    it('revokes every grant received by a deleted counselor across independent and organization relationships only', async () => {
+      const f = await fixture();
+      const otherCounselor = await approvedCounselor();
+      const kept = await relate(f.client, otherCounselor);
+      await db.journalShare.create({
+        data: { journalId: f.journal.id, relationshipId: kept.id },
+      });
+      const secondClient = await user(RoleCode.CLIENT);
+      const secondRelationship = await relate(secondClient, f.counselor);
+      const secondJournal = await sharedJournal(
+        secondClient,
+        [secondRelationship.id],
+        'Second client entry',
+      );
+      const contentBefore = await db.journal.findUniqueOrThrow({
+        where: { id: f.journal.id },
+      });
+      expect((await grants(f.journal.id)).length).toBe(4);
+
+      await app.get(AuthService).softDeleteAccount(f.counselor.id, admin.id);
+
+      expect(await grants(f.journal.id)).toEqual([
+        expect.objectContaining({ relationshipId: kept.id }),
+      ]);
+      expect(await grants(secondJournal.id)).toEqual([]);
+      expect(
+        await db.journal.findUniqueOrThrow({ where: { id: f.journal.id } }),
+      ).toEqual(contentBefore);
+      expect(
+        await db.journal.findUniqueOrThrow({ where: { id: secondJournal.id } }),
+      ).toMatchObject({
+        userId: secondClient.id,
+        deletedAt: null,
+      });
+      expect(
+        (
+          await relationshipStates([
+            f.scoped.id,
+            f.independent.id,
+            f.other.id,
+            secondRelationship.id,
+          ])
+        ).map(({ status }) => status),
+      ).toEqual(['ACTIVE', 'ACTIVE', 'ACTIVE', 'ACTIVE']);
+      await read(otherCounselor, f.journal.id).expect(200);
+      await read(f.counselor, f.journal.id).expect(401);
+    });
+
+    it('retains grants for an inactive account, blocks their use, and leaves them unchanged when the status returns to active', async () => {
+      // There is no deactivation service; the status is set directly to exercise the existing query-time rules.
+      const f = await fixture();
+      const before = await grants(f.journal.id);
+      await db.user.update({
+        where: { id: f.client.id },
+        data: { status: 'INACTIVE' },
+      });
+      expect(await grants(f.journal.id)).toEqual(before);
+      await read(f.counselor, f.journal.id).expect(404);
+      await db.user.update({
+        where: { id: f.client.id },
+        data: { status: 'ACTIVE' },
+      });
+      expect(await grants(f.journal.id)).toEqual(before);
+      await read(f.counselor, f.journal.id).expect(200);
+    });
+
+    it.each([
+      ['during grant revocation', 'BEFORE DELETE ON journal_shares'],
+      ['after grant revocation', 'BEFORE UPDATE ON refresh_tokens'],
+    ])(
+      'commits neither the deletion nor the revocation when the transaction fails %s',
+      async (_label, target) => {
+        const f = await fixture();
+        const before = await grants(f.journal.id);
+        await db.refreshToken.create({
+          data: {
+            userId: f.client.id,
+            tokenHash: randomUUID(),
+            expiresAt: new Date(Date.now() + 60_000),
+          },
+        });
+        await db.$transaction(async (tx) => {
+          await tx.$executeRaw`CREATE FUNCTION integration_fail_account_deletion() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN RAISE EXCEPTION 'Synthetic account deletion failure'; END $$`;
+          await tx.$executeRawUnsafe(
+            `CREATE TRIGGER integration_fail_account_deletion ${target} FOR EACH ROW EXECUTE FUNCTION integration_fail_account_deletion()`,
+          );
+        });
+        try {
+          await expect(
+            app.get(AuthService).softDeleteAccount(f.client.id, admin.id),
+          ).rejects.toThrow();
+        } finally {
+          await db.$executeRaw`DROP FUNCTION integration_fail_account_deletion() CASCADE`;
+        }
+        expect(
+          await db.user.findUniqueOrThrow({ where: { id: f.client.id } }),
+        ).toMatchObject({ deletedAt: null });
+        expect(await grants(f.journal.id)).toEqual(before);
+        expect(
+          await db.refreshToken.count({
+            where: { userId: f.client.id, revokedAt: null },
+          }),
+        ).toBe(1);
+        await read(f.counselor, f.journal.id).expect(200);
+      },
+    );
+  });
 
   it('isolates organization administration from platform authority and diary access', async () => {
     const f = await fixture();
