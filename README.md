@@ -175,7 +175,7 @@ A counselor account created before the counselor approval workflow keeps its `CO
 6. Verify that `GET /auth/me` for the counselor reports `counselorEligible: true` and that the counselor dashboard loads.
 7. Confirm that nothing was restored automatically: the counselor has no journal shares and no relationships it did not have before. Clients must reconnect and share entries explicitly.
 
-The bootstrap requires a verified email. Verification currently cannot complete because no email provider is configured (`MailDelivery` rejects every message), and no development account is verified. Step 2 is therefore blocked until an email delivery adapter exists; do not set `emailVerifiedAt` by hand to get around it. Counselor application and approval themselves do not require a verified email.
+The bootstrap requires a verified email, and no existing development account is verified. In development, enable [local email capture](#local-development-email-capture) and verify the chosen account through the normal verification flow before step 2; never set `emailVerifiedAt` by hand. Without a real provider, verification remains unavailable in production. Counselor application and approval themselves do not require a verified email.
 
 ## Organization invitations
 
@@ -185,6 +185,38 @@ Accept using an authenticated `POST /organizations/invitations/accept` with a JS
 
 Acceptance creates only an ordinary membership. An existing ACTIVE or SUSPENDED episode yields `409` without consuming the invitation or changing roles or permission. LEFT or REMOVED history is retained when a new episode is created. Counselor invitations only admit existing, verified and currently approved counselors.
 
-No production mail provider is configured. To enable sending, bind `MailDelivery` to a transactional email provider and configure its credentials, verified sender/domain, and templates or trusted client destination for the two message types. Honor the cancellation deadline, add deployment-level abuse limits, suppress token-bearing message content in request/provider logs, and disable mail click tracking. The default adapter fails closed with HTTP `503`; the integration fake is only available in tests. No runtime capture or token-return endpoint is provided.
+No production mail provider is configured. To enable sending, implement `MailDelivery` for a transactional email provider, add it as a new `MAIL_DELIVERY` value in `createMailDelivery` and the configuration schema, and configure its credentials, verified sender/domain, and the web origin (`CORS_ORIGIN`). Render messages with the shared `renderMail` (`src/core/mail/mail-content.ts`) so subjects, bodies, and links stay identical across adapters; the verification and invitation services and their token rules do not change. Honor the cancellation deadline, add deployment-level abuse limits, suppress token-bearing message content in request/provider logs, and disable mail click tracking. The default (`MAIL_DELIVERY=none`) fails closed with HTTP `503`. Local capture (below) exists only for development and test. No API endpoint ever returns a token or link.
 
 The database transaction commits only after the provider acknowledges submission. If submission fails or times out, creation rolls back and resend keeps the old token. Email and PostgreSQL cannot commit atomically: if delivery is acknowledged but PostgreSQL subsequently rolls back, the delivered new token is unusable. Provider acknowledgement is not proof of inbox delivery.
+
+## Local development email capture
+
+For development only, outgoing verification and invitation emails can be captured on this machine instead of being sent. Nothing leaves the machine; no account, SMTP server, or paid service is needed.
+
+**Enable it.** In the git-ignored `.env`, set:
+
+```bash
+NODE_ENV=development
+MAIL_DELIVERY=local
+# Optional, default ./.local-mail (git-ignored):
+# LOCAL_MAIL_DIR=.local-mail
+```
+
+Restart the API. Each message is written as a private file (directory `0700`, files `0600`) containing the recipient, subject, type, creation and expiry time, body, and actionable link. The link carries the token in its URL fragment (`#token=`), which browsers never send to servers. Messages are never logged, never returned by the API, and never stored in the database (the database keeps only token hashes). There is no HTTP route for reading them.
+
+**Request and complete email verification.**
+
+1. Sign in as the account and call `POST /auth/email-verification/request` with its access token (response `202 {"verified": false}`).
+2. Read the newest captured message for that address:
+
+   ```bash
+   npm run mail:local -- latest --to <account-email> --purpose verification
+   ```
+
+   It prints the link, the token, and the exact `curl` request. The web app does not yet have a `/verify-email` page, so complete it through the API while signed in as that account: `POST /auth/email-verification/confirm` with the JSON body `{"token": "<token>"}`. The token is never placed in a URL. It works once and expires after 30 minutes; a new request is allowed after one minute.
+
+**Inspect an invitation.** After an invitation is created, run `npm run mail:local -- latest --to <invitee-email> --purpose invitation`. Acceptance rules are unchanged: the invitee must be signed in with that verified email address and call `POST /organizations/invitations/accept` with the JSON token.
+
+**List and clear.** `npm run mail:local -- list [--to <email>] [--purpose verification|invitation] [--limit <n>]` shows metadata only (no links). `npm run mail:local -- show <message-id>` shows one message in full. `npm run mail:local -- clear [--to <email>]` deletes captured message files only; verification challenges and invitations in the database are unchanged.
+
+**Why it cannot be enabled in production.** `MAIL_DELIVERY=local` is accepted only when `NODE_ENV` is explicitly `development` or `test`, checked twice: configuration validation refuses it (including when `NODE_ENV` is unset, which otherwise defaults to `development`), and the delivery factory refuses it again. Either way the API refuses to start rather than falling back to another adapter. The `mail:local` command refuses to run unless `NODE_ENV` is `development` or `test` and capture is enabled. Without a real provider, production keeps failing closed with `503`. Deployments must still set `NODE_ENV=production` explicitly.

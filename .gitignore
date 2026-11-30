@@ -47,6 +47,9 @@ lerna-debug.log*
 .env.production.local
 .env.local
 
+# Local development mail outbox (contains verification and invitation links)
+.local-mail/
+
 # temp directory
 .temp
 .tmp

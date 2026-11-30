@@ -1,55 +1,44 @@
-import { Module, ServiceUnavailableException } from '@nestjs/common';
+import { Module } from '@nestjs/common';
+import { frontendOrigin } from './mail-content';
+import { LocalMailCapture, localMailDirectory } from './local-mail-capture';
+import { MailDelivery, UnconfiguredMailDelivery } from './mail-delivery';
 
-export type MailMessage =
-  | {
-      purpose: 'ORGANIZATION_INVITATION';
-      to: string;
-      token: string;
-      organizationName: string;
-      invitationType: 'CLIENT' | 'COUNSELOR';
-      expiresAt: Date;
-    }
-  | {
-      purpose: 'EMAIL_VERIFICATION';
-      to: string;
-      token: string;
-      expiresAt: Date;
-    };
+export {
+  deliver,
+  MailDelivery,
+  UnconfiguredMailDelivery,
+  type MailMessage,
+} from './mail-delivery';
 
-export abstract class MailDelivery {
-  // Resolve only after the provider has accepted this message. Adapters must
-  // honor cancellation and must not log or return the message or its token.
-  abstract send(message: MailMessage, signal: AbortSignal): Promise<void>;
-}
+export const LOCAL_MAIL_ENVIRONMENTS = ['development', 'test'] as const;
+export const LOCAL_MAIL_REFUSAL =
+  'MAIL_DELIVERY=local is only allowed when NODE_ENV is development or test.';
 
-export async function deliver(mail: MailDelivery, message: MailMessage) {
-  const signal = AbortSignal.timeout(3_000);
-  try {
-    await new Promise<void>((resolve, reject) => {
-      signal.addEventListener(
-        'abort',
-        () => reject(new Error('Email delivery timed out')),
-        { once: true },
-      );
-      void Promise.resolve()
-        .then(() => mail.send(message, signal))
-        .then(resolve, reject);
-    });
-  } catch {
-    // Do not pass provider errors to the HTTP layer or logger; they may carry
-    // the recipient, message body or provider credentials.
-    throw new ServiceUnavailableException('Email delivery is unavailable');
+// Selects the delivery adapter. `none` (the default) fails closed. `local`
+// captures messages on this machine and is refused outside development and
+// test, so the application does not start. Unknown values are refused too:
+// there is never a silent fallback between adapters. `env` is read after
+// ConfigModule has validated the configuration and loaded `.env`.
+export function createMailDelivery(
+  env: NodeJS.ProcessEnv = process.env,
+): MailDelivery {
+  const mode = env.MAIL_DELIVERY || 'none';
+  if (mode === 'none') return new UnconfiguredMailDelivery();
+  if (mode === 'local') {
+    if (
+      !(LOCAL_MAIL_ENVIRONMENTS as readonly string[]).includes(
+        env.NODE_ENV ?? '',
+      )
+    )
+      throw new Error(LOCAL_MAIL_REFUSAL);
+    return new LocalMailCapture(localMailDirectory(env), frontendOrigin(env));
   }
+  throw new Error('Unsupported MAIL_DELIVERY value.');
 }
 
 @Module({
   providers: [
-    {
-      provide: MailDelivery,
-      useValue: {
-        send: () => Promise.reject(new Error('No email provider configured')),
-      } satisfies MailDelivery,
-    },
+    { provide: MailDelivery, useFactory: () => createMailDelivery() },
   ],
   exports: [MailDelivery],
 })

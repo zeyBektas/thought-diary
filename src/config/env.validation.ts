@@ -1,5 +1,8 @@
 import * as Joi from 'joi';
 
+const localMailRefusal =
+  'MAIL_DELIVERY=local is only allowed when NODE_ENV is explicitly development or test';
+
 export const validationSchema = Joi.object({
   NODE_ENV: Joi.string()
     .valid('development', 'production', 'test')
@@ -14,4 +17,20 @@ export const validationSchema = Joi.object({
 
   JWT_REFRESH_SECRET: Joi.string().required(),
   JWT_REFRESH_EXPIRES_IN: Joi.string().default('30d'),
+
+  // `none` fails closed. `local` captures messages in a private local outbox
+  // and is accepted only in development or test (see the rule below).
+  MAIL_DELIVERY: Joi.string().valid('none', 'local').default('none'),
+  LOCAL_MAIL_DIR: Joi.string().trim().min(1),
+}).custom((value: { MAIL_DELIVERY: string }, helpers) => {
+  // Judge the supplied NODE_ENV, not the `development` default: a host that
+  // omits NODE_ENV must not be able to select the local outbox.
+  const original = helpers.original as { NODE_ENV?: unknown } | undefined;
+  if (
+    value.MAIL_DELIVERY === 'local' &&
+    original?.NODE_ENV !== 'development' &&
+    original?.NODE_ENV !== 'test'
+  )
+    return helpers.message({ custom: localMailRefusal });
+  return value;
 });
