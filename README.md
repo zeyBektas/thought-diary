@@ -31,6 +31,23 @@
 $ npm install
 ```
 
+## Local development database
+
+`docker-compose.yml` runs PostgreSQL (and optional pgAdmin) for local development only. Both are published on `127.0.0.1` (ports `15434` and `5050`), so they are not reachable from other machines on the network.
+
+Credentials are never stored in tracked files. Copy `.env.example` to the git-ignored `.env`, generate fresh values (for example `openssl rand -hex 32`), and keep `POSTGRES_PASSWORD` identical to the password inside `DATABASE_URL`. Compose reads `POSTGRES_PASSWORD` and `PGADMIN_DEFAULT_PASSWORD` from that `.env` and refuses to start without them; there are no default passwords. Restrict the file to your user (`chmod 600 .env`).
+
+```bash
+$ docker compose up -d dev-db
+```
+
+`POSTGRES_PASSWORD` only initializes a new, empty volume. To rotate the password of an existing database without touching its data, change the role password inside the running container, then update both values in `.env` and recreate the container so its configuration matches:
+
+```bash
+$ docker exec -i thought-diary-db psql -U postgres -d nest    # then: \password postgres
+$ docker compose up -d dev-db
+```
+
 ## Compile and run the project
 
 ```bash
