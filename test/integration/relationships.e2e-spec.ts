@@ -4,6 +4,7 @@ import { RoleCode } from '@prisma/client';
 import { Server } from 'node:http';
 import * as bcrypt from 'bcrypt';
 import request from 'supertest';
+import { listenOnIntegrationHost } from './http-server';
 import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/core/prisma/prisma.service';
 import { UsersService } from '../../src/modules/users/users.service';
@@ -29,7 +30,7 @@ describe('isolated relationship lifecycle', () => {
         transform: true,
       }),
     );
-    await app.init();
+    await listenOnIntegrationHost(app);
     prisma = app.get(PrismaService);
     for (const code of [RoleCode.CLIENT, RoleCode.COUNSELOR])
       await prisma.role.upsert({

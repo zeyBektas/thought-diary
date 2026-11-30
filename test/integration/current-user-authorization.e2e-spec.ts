@@ -5,6 +5,7 @@ import { RoleCode } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { Server } from 'node:http';
 import request from 'supertest';
+import { listenOnIntegrationHost } from './http-server';
 import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/core/prisma/prisma.service';
 import { AuthService } from '../../src/modules/auth/auth.service';
@@ -28,7 +29,7 @@ describe('isolated current-user authorization', () => {
         transform: true,
       }),
     );
-    await app.init();
+    await listenOnIntegrationHost(app);
     db = app.get(PrismaService);
     for (const code of [
       RoleCode.CLIENT,

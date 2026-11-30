@@ -5,6 +5,7 @@ import { CounselorApprovalStatus, RoleCode } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { Server } from 'node:http';
 import request from 'supertest';
+import { listenOnIntegrationHost } from './http-server';
 import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/core/prisma/prisma.service';
 
@@ -33,7 +34,7 @@ describe('isolated counselor application and review', () => {
         transform: true,
       }),
     );
-    await app.init();
+    await listenOnIntegrationHost(app);
     db = app.get(PrismaService);
     for (const code of Object.values(RoleCode)) {
       const role = await db.role.upsert({

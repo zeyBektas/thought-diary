@@ -11,6 +11,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Server } from 'node:http';
 import request from 'supertest';
+import { listenOnIntegrationHost } from './http-server';
 import { AppModule } from '../../src/app.module';
 
 type Actor = { id: string; email: string; access: string };
@@ -72,7 +73,7 @@ describe('isolated organization invitations and verified email', () => {
         transform: true,
       }),
     );
-    await app.init();
+    await listenOnIntegrationHost(app);
     db = app.get(PrismaService);
     for (const code of Object.values(RoleCode)) {
       const role = await db.role.upsert({

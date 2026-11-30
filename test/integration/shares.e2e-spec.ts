@@ -5,6 +5,7 @@ import { Server } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import * as bcrypt from 'bcrypt';
 import request from 'supertest';
+import { listenOnIntegrationHost } from './http-server';
 import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/core/prisma/prisma.service';
 import { UsersService } from '../../src/modules/users/users.service';
@@ -33,7 +34,7 @@ describe('isolated diary sharing', () => {
         transform: true,
       }),
     );
-    await app.init();
+    await listenOnIntegrationHost(app);
     db = app.get(PrismaService);
     for (const code of [RoleCode.CLIENT, RoleCode.COUNSELOR])
       await db.role.upsert({ where: { code }, update: {}, create: { code } });

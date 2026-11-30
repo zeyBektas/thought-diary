@@ -5,6 +5,7 @@ import { RoleCode, type CareRelationship, type Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { Server } from 'node:http';
 import request from 'supertest';
+import { listenOnIntegrationHost } from './http-server';
 import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/core/prisma/prisma.service';
 
@@ -30,7 +31,7 @@ describe('isolated relationship reconnection', () => {
         transform: true,
       }),
     );
-    await app.init();
+    await listenOnIntegrationHost(app);
     db = app.get(PrismaService);
     const clientRole = await db.role.upsert({
       where: { code: RoleCode.CLIENT },

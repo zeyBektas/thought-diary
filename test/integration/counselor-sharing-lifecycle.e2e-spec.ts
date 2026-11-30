@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { Server } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import request from 'supertest';
+import { listenOnIntegrationHost } from './http-server';
 import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/core/prisma/prisma.service';
 
@@ -37,7 +38,7 @@ describe('isolated counselor suspension and diary grants', () => {
         transform: true,
       }),
     );
-    await app.init();
+    await listenOnIntegrationHost(app);
     db = app.get(PrismaService);
     const ensureRole = (code: RoleCode) =>
       db.role.upsert({ where: { code }, update: {}, create: { code } });

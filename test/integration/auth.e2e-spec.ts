@@ -3,6 +3,7 @@ import { Test } from '@nestjs/testing';
 import { RoleCode } from '@prisma/client';
 import { Server } from 'node:http';
 import request from 'supertest';
+import { listenOnIntegrationHost } from './http-server';
 import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/core/prisma/prisma.service';
 import { AuthService } from '../../src/modules/auth/auth.service';
@@ -23,7 +24,7 @@ describe('isolated authentication', () => {
         transform: true,
       }),
     );
-    await app.init();
+    await listenOnIntegrationHost(app);
     prisma = app.get(PrismaService);
     await prisma.role.upsert({
       where: { code: RoleCode.CLIENT },

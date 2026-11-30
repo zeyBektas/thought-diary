@@ -5,6 +5,7 @@ import { RoleCode } from '@prisma/client';
 import { Server } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
+import { listenOnIntegrationHost } from './http-server';
 import { AppModule } from '../../src/app.module';
 import { PrismaService } from '../../src/core/prisma/prisma.service';
 
@@ -35,7 +36,7 @@ describe('isolated counselor diary reads', () => {
         transform: true,
       }),
     );
-    await app.init();
+    await listenOnIntegrationHost(app);
     db = app.get(PrismaService);
     const cr = await db.role.upsert({
       where: { code: RoleCode.COUNSELOR },
