@@ -12,7 +12,13 @@ import {
 } from '@nestjs/common';
 import { InvitationType } from '@prisma/client';
 import { Transform } from 'class-transformer';
-import { IsEmail, IsEnum, IsString, MaxLength } from 'class-validator';
+import {
+  IsEmail,
+  IsEnum,
+  IsString,
+  MaxLength,
+  MinLength,
+} from 'class-validator';
 import type { Request } from 'express';
 import { normalizeEmail } from '@/core/mail/email-token';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -37,6 +43,23 @@ class AcceptInvitationDto {
   token!: string;
 }
 
+class InvitationRegistrationDto extends AcceptInvitationDto {
+  @IsString()
+  @MinLength(8)
+  @MaxLength(100)
+  password!: string;
+
+  @IsString()
+  @MinLength(1)
+  @MaxLength(50)
+  firstName!: string;
+
+  @IsString()
+  @MinLength(1)
+  @MaxLength(50)
+  lastName!: string;
+}
+
 type Authenticated = Request & { user: CurrentUser };
 
 @Controller('organizations/invitations')
@@ -47,6 +70,12 @@ export class PublicInvitationController {
   @HttpCode(HttpStatus.OK)
   status(@Body() dto: AcceptInvitationDto) {
     return this.invitations.linkStatus(dto.token);
+  }
+
+  @Post('register')
+  @HttpCode(HttpStatus.ACCEPTED)
+  register(@Body() dto: InvitationRegistrationDto) {
+    return this.invitations.registerInvitee(dto);
   }
 }
 

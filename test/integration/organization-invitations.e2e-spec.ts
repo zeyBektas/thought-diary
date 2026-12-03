@@ -226,6 +226,96 @@ describe('isolated organization invitations and verified email', () => {
     });
   });
 
+  it('registers invitees without revealing whether an account exists and requires separate verification', async () => {
+    const org = await organization();
+    const existing = await actor();
+    const existingInvitation = await invite(org, existing.email);
+    const email = address();
+    const freshInvitation = await invite(org, email);
+    const input = {
+      firstName: 'Synthetic',
+      lastName: 'Invitee',
+      password: 'synthetic-password',
+    };
+    const register = (token: string) =>
+      http()
+        .post('/organizations/invitations/register')
+        .send({ ...input, token });
+    const oldResponse = await register(existingInvitation.token).expect(202);
+    const newResponse = await register(freshInvitation.token).expect(202);
+    expect(oldResponse.body).toEqual(newResponse.body);
+    expect(JSON.stringify(newResponse.body)).not.toContain(
+      freshInvitation.token,
+    );
+    expect(JSON.stringify(newResponse.body)).not.toContain(
+      hash(freshInvitation.token),
+    );
+    expect(await db.user.count({ where: { email: existing.email } })).toBe(1);
+    const account = await db.user.findUniqueOrThrow({ where: { email } });
+    expect(account.emailVerifiedAt).toBeNull();
+    const login = await http()
+      .post('/auth/login')
+      .send({ email, password: input.password })
+      .expect(200);
+    const by = {
+      id: account.id,
+      email,
+      access: (login.body as { accessToken: string }).accessToken,
+    };
+    await invalid(by, freshInvitation.token);
+    await http()
+      .post('/auth/email-verification/request')
+      .set(...auth(by))
+      .expect(202);
+    const challenge = mail.take('EMAIL_VERIFICATION', email);
+    await http()
+      .post('/auth/email-verification/confirm')
+      .set(...auth(by))
+      .send({ token: challenge.token })
+      .expect(200);
+    await accept(by, freshInvitation.token).expect(200);
+    await invalid(by, freshInvitation.token);
+    expect(
+      await db.organizationMembership.count({ where: scope(org, by) }),
+    ).toBe(1);
+    expect((await register(freshInvitation.token).expect(202)).body).toEqual(
+      newResponse.body,
+    );
+  });
+
+  it('does not expose organization or account details for unavailable organizations', async () => {
+    const org = await organization();
+    const invitation = await invite(org, address());
+    await db.organization.update({
+      where: { id: org },
+      data: { status: 'SUSPENDED' },
+    });
+    const response = await http()
+      .post('/organizations/invitations/status')
+      .send({ token: invitation.token })
+      .expect(200);
+    expect(response.body).toEqual({ status: 'INVALID' });
+  });
+
+  it('does not create duplicate accounts for concurrent invitation registrations', async () => {
+    const org = await organization();
+    const email = address();
+    const invitation = await invite(org, email);
+    const body = {
+      token: invitation.token,
+      firstName: 'Synthetic',
+      lastName: 'Invitee',
+      password: 'synthetic-password',
+    };
+    const responses = await Promise.all([
+      http().post('/organizations/invitations/register').send(body),
+      http().post('/organizations/invitations/register').send(body),
+    ]);
+    expect(responses.map((response) => response.status)).toEqual([202, 202]);
+    expect(responses[0].body).toEqual(responses[1].body);
+    expect(await db.user.count({ where: { email } })).toBe(1);
+  });
+
   async function persistMembership(
     org: string,
     by: Actor,

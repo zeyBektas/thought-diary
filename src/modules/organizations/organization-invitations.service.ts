@@ -18,6 +18,9 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InvitationType, Prisma, RoleCode } from '@prisma/client';
+import * as bcrypt from 'bcrypt';
+import { randomUUID } from 'node:crypto';
+import { BCRYPT_HASH_ROUNDS } from '../auth/auth.constants';
 import { lockEligibleCounselor } from '../counselors/counselor-eligibility';
 import {
   isCurrentPlatformAdmin,
@@ -52,6 +55,76 @@ export class OrganizationInvitationsService {
     private readonly prisma: PrismaService,
     private readonly mail: MailDelivery,
   ) {}
+
+  async registerInvitee(input: {
+    token: string;
+    password: string;
+    firstName: string;
+    lastName: string;
+  }) {
+    // Always perform password hashing, including for existing accounts. The
+    // response never identifies an account or creates an authenticated session.
+    const passwordHash = await bcrypt.hash(input.password, BCRYPT_HASH_ROUNDS);
+    const response = {
+      message:
+        'If registration is possible, sign in and verify your email to continue.',
+    };
+    if (!isEmailToken(input.token)) return response;
+    const tokenHash = hashEmailToken(input.token);
+    const hint = await this.prisma.organizationInvitation.findUnique({
+      where: { tokenHash },
+      select: { id: true, organizationId: true },
+    });
+    if (!hint) return response;
+    await this.transaction(async (tx) => {
+      const [organization] = await tx.$queryRaw<
+        { id: string }[]
+      >`SELECT id FROM organizations WHERE id = ${hint.organizationId} AND status = 'ACTIVE' AND "deletedAt" IS NULL FOR UPDATE`;
+      if (!organization) return;
+      await tx.$queryRaw`SELECT id FROM organization_invitations WHERE id = ${hint.id} FOR UPDATE`;
+      const invitation = await tx.organizationInvitation.findUnique({
+        where: { id: hint.id },
+        select: {
+          email: true,
+          type: true,
+          status: true,
+          expiresAt: true,
+          tokenHash: true,
+        },
+      });
+      const now = await databaseNow(tx);
+      if (
+        !invitation ||
+        invitation.status !== 'PENDING' ||
+        invitation.type !== 'CLIENT' ||
+        invitation.expiresAt <= now ||
+        !matchesEmailTokenHash(tokenHash, invitation.tokenHash)
+      )
+        return;
+      const email = normalizeEmail(invitation.email);
+      const role = await tx.role.findUnique({
+        where: { code: RoleCode.CLIENT },
+        select: { id: true, deletedAt: true },
+      });
+      if (!role || role.deletedAt)
+        throw new InternalServerErrorException('CLIENT role is not configured');
+      // Fail closed on legacy rows with equivalent normalized email. The
+      // unique email index handles races with other registration writers.
+      const id = randomUUID();
+      const roleAssignmentId = randomUUID();
+      await tx.$executeRaw`
+        WITH created AS (
+          INSERT INTO users (id, email, "passwordHash", "firstName", "lastName", "roleId", "updatedAt")
+          SELECT ${id}, ${email}, ${passwordHash}, ${input.firstName.trim()}, ${input.lastName.trim()}, ${role.id}, ${now}
+          WHERE NOT EXISTS (SELECT 1 FROM users WHERE lower(btrim(email)) = ${email})
+          ON CONFLICT DO NOTHING RETURNING id
+        )
+        INSERT INTO user_roles (id, "userId", "roleId")
+        SELECT ${roleAssignmentId}, id, ${role.id} FROM created
+      `;
+    });
+    return response;
+  }
 
   async linkStatus(token: string) {
     if (!isEmailToken(token)) return { status: 'INVALID' };
