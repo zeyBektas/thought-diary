@@ -145,6 +145,50 @@ export class OrganizationsService {
     return organization;
   }
 
+  organizationHistory(actorId: string, organizationId: string) {
+    return this.transaction(async (tx) => {
+      await this.requirePlatformAdmin(tx, actorId);
+      const organization = await tx.organization.findFirst({
+        where: { id: organizationId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!organization) throw new NotFoundException('Organization not found');
+      const events = await tx.auditLog.findMany({
+        where: {
+          organizationId,
+          targetId: organizationId,
+          targetType: 'ORGANIZATION',
+          action: {
+            in: [
+              'ORGANIZATION_CREATED',
+              'ORGANIZATION_SUSPENDED',
+              'ORGANIZATION_REACTIVATED',
+            ],
+          },
+          result: 'SUCCESS',
+        },
+        select: {
+          id: true,
+          actorUserId: true,
+          action: true,
+          createdAt: true,
+          metadata: true,
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      });
+      return events.map(({ metadata, ...event }) => ({
+        ...event,
+        reason:
+          metadata &&
+          typeof metadata === 'object' &&
+          !Array.isArray(metadata) &&
+          typeof metadata.reason === 'string'
+            ? metadata.reason
+            : null,
+      }));
+    });
+  }
+
   async setStatus(
     actorId: string,
     organizationId: string,

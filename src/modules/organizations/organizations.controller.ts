@@ -137,6 +137,17 @@ export class AdminOrganizationsController {
     return this.organizations.getForPlatformAdmin(organizationId);
   }
 
+  @Get(':organizationId/history')
+  historyOrganization(
+    @Req() request: AuthenticatedRequest,
+    @Param('organizationId', ParseUUIDPipe) organizationId: string,
+  ) {
+    return this.organizations.organizationHistory(
+      request.user.userId,
+      organizationId,
+    );
+  }
+
   @Post(':organizationId/suspend')
   @HttpCode(HttpStatus.OK)
   suspend(

@@ -137,6 +137,94 @@ describe('isolated organization lifecycle and scoped authorization', () => {
       .send(decision);
   }
 
+  it('exposes only scoped lifecycle history to current platform administrators', async () => {
+    const id = await organization();
+    const other = await organization();
+    const member = await user(RoleCode.CLIENT);
+    await promote(id, member);
+    await lifecycle(id, 'suspend').expect(200);
+    await lifecycle(id, 'reactivate').expect(200);
+    await lifecycle(other, 'suspend').expect(200);
+    await db.auditLog.updateMany({
+      where: { organizationId: id, action: 'ORGANIZATION_CREATED' },
+      data: {
+        metadata: {
+          to: 'ACTIVE',
+          token: 'synthetic-secret',
+          content: 'synthetic-journal-content',
+        },
+      },
+    });
+    await db.auditLog.create({
+      data: {
+        actorUserId: admin.id,
+        organizationId: id,
+        targetId: id,
+        targetType: 'ORGANIZATION',
+        action: 'UNRELATED',
+        result: 'SUCCESS',
+        metadata: { secret: 'synthetic-secret' },
+      },
+    });
+    await http()
+      .get(`${adminOrg(id)}/history`)
+      .expect(401);
+    await http()
+      .get(`${adminOrg(id)}/history`)
+      .set(...auth(member))
+      .expect(403);
+    const response = await http()
+      .get(`${adminOrg(id)}/history`)
+      .set(...auth(admin))
+      .expect(200);
+    const events = response.body as {
+      action: string;
+      actorUserId: string;
+      reason: string | null;
+    }[];
+    expect(events.map((event) => event.action).sort()).toEqual([
+      'ORGANIZATION_CREATED',
+      'ORGANIZATION_REACTIVATED',
+      'ORGANIZATION_SUSPENDED',
+    ]);
+    expect(events.every((event) => event.actorUserId === admin.id)).toBe(true);
+    expect(
+      events.filter((event) => event.reason === decision.reason),
+    ).toHaveLength(2);
+    expect(JSON.stringify(response.body)).not.toContain('synthetic-secret');
+    expect(JSON.stringify(response.body)).not.toContain(
+      'synthetic-journal-content',
+    );
+    await http()
+      .get(`${adminOrg(randomUUID())}/history`)
+      .set(...auth(admin))
+      .expect(404);
+  });
+
+  it('serializes duplicate lifecycle decisions without duplicate audit events', async () => {
+    const id = await organization();
+    const outcomes = await Promise.all([
+      lifecycle(id, 'suspend'),
+      lifecycle(id, 'suspend'),
+    ]);
+    expect(outcomes.map((item) => item.status).sort()).toEqual([200, 409]);
+    expect(
+      await db.auditLog.count({
+        where: { organizationId: id, action: 'ORGANIZATION_SUSPENDED' },
+      }),
+    ).toBe(1);
+    const reactivations = await Promise.all([
+      lifecycle(id, 'reactivate'),
+      lifecycle(id, 'reactivate'),
+    ]);
+    expect(reactivations.map((item) => item.status).sort()).toEqual([200, 409]);
+    expect(
+      await db.auditLog.count({
+        where: { organizationId: id, action: 'ORGANIZATION_REACTIVATED' },
+      }),
+    ).toBe(1);
+  });
+
   function membershipAction(
     organizationId: string,
     membershipId: string,

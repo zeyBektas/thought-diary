@@ -183,6 +183,10 @@ A counselor account created before the counselor approval workflow keeps its `CO
 
 The bootstrap requires a verified email, and no existing development account is verified. In development, enable [local email capture](#local-development-email-capture) and verify the chosen account through the normal verification flow before step 2; never set `emailVerifiedAt` by hand. Without a real provider, verification remains unavailable in production. Counselor application and approval themselves do not require a verified email.
 
+## Organization lifecycle history
+
+Platform Admins can review successful organization creation, suspension and reactivation events with `GET /admin/organizations/:organizationId/history`. The response contains the event ID, action, actor user ID, timestamp and recorded reason (when present), rather than arbitrary audit metadata. Repeated transitions to the current state return `409` and do not create another lifecycle event. Suspension leaves membership and relationship records intact but revokes organization-associated journal shares; reactivation does not restore those shares.
+
 ## Organization invitations
 
 Current Platform Admins and effective Organization Admins in the named organization can manage invitations under `/organizations/:organizationId/invitations`: `POST` to create, `GET` to list, `GET /:invitationId` to inspect, and `POST /:invitationId/resend` or `/revoke`. A Platform Admin can still inspect or revoke while the organization is suspended. Pending invitations expire after seven days; resend rotates the secret without changing the deadline.
