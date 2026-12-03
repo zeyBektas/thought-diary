@@ -53,6 +53,27 @@ export class OrganizationInvitationsService {
     private readonly mail: MailDelivery,
   ) {}
 
+  async linkStatus(token: string) {
+    if (!isEmailToken(token)) return { status: 'INVALID' };
+    const invitation = await this.prisma.organizationInvitation.findUnique({
+      where: { tokenHash: hashEmailToken(token) },
+      select: {
+        status: true,
+        expiresAt: true,
+        organization: { select: { status: true, deletedAt: true } },
+      },
+    });
+    if (!invitation) return { status: 'INVALID' };
+    if (invitation.status !== 'PENDING') return { status: invitation.status };
+    if (invitation.expiresAt <= new Date()) return { status: 'EXPIRED' };
+    if (
+      invitation.organization.status !== 'ACTIVE' ||
+      invitation.organization.deletedAt
+    )
+      return { status: 'INVALID' };
+    return { status: 'PENDING' };
+  }
+
   async create(
     actorId: string,
     organizationId: string,

@@ -179,6 +179,53 @@ describe('isolated organization invitations and verified email', () => {
     });
   }
 
+  it('returns only safe link status for known tokens and generic invalid status for unknown tokens', async () => {
+    const org = await organization();
+    const by = await actor();
+    const invitation = await invite(org, by.email);
+    const status = (token: string) =>
+      http().post('/organizations/invitations/status').send({ token });
+    const pending = await status(invitation.token).expect(200);
+    expect(pending.body).toEqual({ status: 'PENDING' });
+    expect(pending.text).not.toContain(invitation.token);
+    expect(pending.text).not.toContain(hash(invitation.token));
+    expect((await status('malformed').expect(200)).body).toEqual({
+      status: 'INVALID',
+    });
+    await change(org, invitation.id, 'resend').expect(200);
+    const rotated = mail.take('ORGANIZATION_INVITATION', by.email).token;
+    expect((await status(invitation.token).expect(200)).body).toEqual({
+      status: 'INVALID',
+    });
+    expect((await status(rotated).expect(200)).body).toEqual({
+      status: 'PENDING',
+    });
+    expect(
+      (
+        await status(randomUUID().replaceAll('-', '').padEnd(43, 'x')).expect(
+          200,
+        )
+      ).body,
+    ).toEqual({ status: 'INVALID' });
+    await change(org, invitation.id, 'revoke').expect(200);
+    expect((await status(rotated).expect(200)).body).toEqual({
+      status: 'REVOKED',
+    });
+    const expired = await invite(org, by.email);
+    await db.organizationInvitation.update({
+      where: { id: expired.id },
+      data: { expiresAt: new Date(0) },
+    });
+    expect((await status(expired.token).expect(200)).body).toEqual({
+      status: 'EXPIRED',
+    });
+    const accepted = await invite(org, by.email);
+    await accept(by, accepted.token).expect(200);
+    expect((await status(accepted.token).expect(200)).body).toEqual({
+      status: 'ACCEPTED',
+    });
+  });
+
   async function persistMembership(
     org: string,
     by: Actor,

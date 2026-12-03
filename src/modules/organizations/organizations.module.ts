@@ -6,7 +6,10 @@ import {
   OrganizationsController,
 } from './organizations.controller';
 import { OrganizationsService } from './organizations.service';
-import { OrganizationInvitationsController } from './organization-invitations.controller';
+import {
+  OrganizationInvitationsController,
+  PublicInvitationController,
+} from './organization-invitations.controller';
 import { OrganizationInvitationsService } from './organization-invitations.service';
 
 @Module({
@@ -15,6 +18,7 @@ import { OrganizationInvitationsService } from './organization-invitations.servi
     OrganizationsController,
     AdminOrganizationsController,
     OrganizationInvitationsController,
+    PublicInvitationController,
   ],
   providers: [
     OrganizationsService,

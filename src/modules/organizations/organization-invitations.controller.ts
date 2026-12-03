@@ -39,6 +39,17 @@ class AcceptInvitationDto {
 
 type Authenticated = Request & { user: CurrentUser };
 
+@Controller('organizations/invitations')
+export class PublicInvitationController {
+  constructor(private readonly invitations: OrganizationInvitationsService) {}
+
+  @Post('status')
+  @HttpCode(HttpStatus.OK)
+  status(@Body() dto: AcceptInvitationDto) {
+    return this.invitations.linkStatus(dto.token);
+  }
+}
+
 @Controller('organizations')
 @UseGuards(JwtAuthGuard)
 export class OrganizationInvitationsController {
